@@ -6,6 +6,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { CircleHelp } from "lucide-react";
 import { FormField } from "@/components/shared/form/FormField";
 import { toast } from "@/lib/toast";
+import { isUserTeamAdminForSingleTeam } from "@/utils/roles";
+import type { Team } from "../key_team_helpers/key_list";
 import AgentSelector from "../agent_management/AgentSelector";
 import RateLimitTypeFormItem from "../common_components/RateLimitTypeFormItem";
 import NumericalInput from "../shared/numerical_input";
@@ -193,3 +195,61 @@ export const KeyBudgetNumberField = ({
     )}
   </FormField>
 );
+
+type KeyTeamOption = Pick<Team, "team_id" | "team_alias" | "organization_id" | "members_with_roles">;
+
+export const KeyTeamField = ({
+  control,
+  teams,
+  sourceTeamId,
+  organizationId,
+  delegated,
+  hasProject,
+  userId,
+  onChange,
+}: {
+  control: Control<KeyEditFormValues>;
+  teams?: readonly KeyTeamOption[] | null;
+  sourceTeamId?: string | null;
+  organizationId?: string | null;
+  delegated: boolean;
+  hasProject: boolean;
+  userId: string;
+  onChange: (setField: (value: string | null) => void, teamId: string | null) => void;
+}) => {
+  const source = teams?.find((team) => team.team_id === sourceTeamId);
+  const isAdmin = (team: KeyTeamOption | undefined) =>
+    isUserTeamAdminForSingleTeam(team?.members_with_roles ?? null, userId);
+  const orgTeams = organizationId ? teams?.filter((team) => team.organization_id === organizationId) : teams;
+  const visibleTeams = (orgTeams ?? []).filter((team) => !delegated || team.team_id === sourceTeamId || isAdmin(team));
+  const label = (team: KeyTeamOption) => `${team.team_alias} (${team.team_id})`;
+
+  return (
+    <FormField
+      control={control}
+      name="team_id"
+      label="Team ID"
+      description={hasProject ? "Team is locked because this key belongs to a project" : undefined}
+    >
+      {({ value, onChange: setField, id }) => (
+        <Select
+          value={value ?? null}
+          onValueChange={(teamId: string | null) => onChange(setField, teamId)}
+          disabled={hasProject || (delegated && !isAdmin(source))}
+          items={Object.fromEntries(visibleTeams.map((team) => [team.team_id, label(team)]))}
+        >
+          <SelectTrigger id={id} className="w-full">
+            <SelectValue placeholder="Select team" />
+          </SelectTrigger>
+          <SelectContent>
+            {visibleTeams.map((team) => (
+              <SelectItem key={team.team_id} value={team.team_id}>
+                {label(team)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+    </FormField>
+  );
+};

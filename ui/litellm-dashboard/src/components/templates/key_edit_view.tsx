@@ -5,7 +5,6 @@ import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings"
 import PolicySelector from "@/components/policies/PolicySelector";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -35,6 +34,7 @@ import {
   KeyBudgetNumberField,
   KeyMetadataField,
   KeyRateLimitFields,
+  KeyTeamField,
   KeyTypeSelect,
   labelWithHint,
   moveMetadataTagsToTagsField,
@@ -101,14 +101,15 @@ export function KeyEditView({
   const canEditGuardrails = premiumUser || (userRole != null && rolesWithWriteAccess.includes(userRole));
   const canViewPolicies = hasCapability(userRole, "viewPolicies");
   const canViewPrompts = hasCapability(userRole, "viewPrompts");
-  const canEditEstimates = userRole != null && isProxyAdminRole(userRole);
-  const estimateTooltip = estimateTooltips(canEditEstimates);
+  const isProxyAdmin = isProxyAdminRole(userRole ?? "");
   const form = useZodForm<KeyEditFormValues, KeyEditFormValues>(keyEditFormSchema, {
     defaultValues: toKeyEditFormValues(keyData),
   });
   const [promptsList, setPromptsList] = useState<string[]>([]);
   const [tagsList, setTagsList] = useState<Record<string, Tag>>({});
   const team = teams?.find((team) => team.team_id === keyData.team_id);
+  const teamOrganizationId = team?.organization_id ?? keyData.organization_id;
+  const isDelegatedTeamEdit = !isProxyAdmin && Boolean(keyData.team_id && teamOrganizationId);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [disabledCallbacks, setDisabledCallbacks] = useState<string[]>(
     Array.isArray(keyData.metadata?.litellm_disabled_callbacks)
@@ -312,12 +313,31 @@ export function KeyEditView({
         values.router_settings = routerSettings;
       }
 
+      const dirtyFields = Object.keys(form.formState.dirtyFields);
+      if (isDelegatedTeamEdit && values.team_id && values.team_id !== keyData.team_id) {
+        const hasOtherChanges = [
+          dirtyFields.some((field) => field !== "team_id"),
+          !budgetLimitsUnchanged,
+          values.model_max_budget !== undefined,
+          endUserBudgetUpdate !== undefined,
+          routerSettings !== undefined,
+          autoRotationEnabled !== Boolean(keyData.auto_rotate),
+          rotationInterval !== (keyData.rotation_interval ?? ""),
+          neverExpire !== !keyData.expires,
+          JSON.stringify(budgetFallbacks) !== JSON.stringify(keyData.budget_fallbacks ?? {}),
+          JSON.stringify(tag_rpm_limit) !==
+            JSON.stringify(tagRowsToLimits(tagLimitsToRows(keyData.metadata?.tag_rpm_limit)).tag_rpm_limit),
+        ].some(Boolean);
+        if (hasOtherChanges) return toast.error("Save or revert your other changes before changing teams.");
+        return await onSubmit({ token: values.token, team_id: values.team_id }, ["team_id"]);
+      }
+
       await onSubmit(
         withNormalizedEstimates({
           ...values,
           ...(detachProject && enableProjectsUI && canDetachProject ? { project_id: null } : {}),
         }),
-        [...Object.keys(form.formState.dirtyFields), ...(budgetLimitsUnchanged ? [] : ["budget_limits"])],
+        [...dirtyFields, ...(budgetLimitsUnchanged ? [] : ["budget_limits"])],
       );
     } finally {
       setIsKeySaving(false);
@@ -332,6 +352,7 @@ export function KeyEditView({
 
   const handleTeamChange = (setField: (value: string | null) => void, teamId: string | null) => {
     setField(teamId);
+    if (isDelegatedTeamEdit) return;
     const selectedTeam = teams?.find((t) => t.team_id === teamId) || null;
     if (selectedTeam?.organization_id) {
       setSelectedOrganizationId(selectedTeam.organization_id);
@@ -344,7 +365,7 @@ export function KeyEditView({
 
   const handleDisabledCallbacksChange = (internalValues: string[]) => {
     setDisabledCallbacks(mapInternalToDisplayNames(internalValues));
-    form.setValue("disabled_callbacks", internalValues);
+    form.setValue("disabled_callbacks", internalValues, { shouldDirty: true });
   };
 
   const modelOptions = [
@@ -355,10 +376,6 @@ export function KeyEditView({
       disabled: hasAllModelsSentinel(selectedModels),
     })),
   ];
-
-  const visibleTeams = selectedOrganizationId
-    ? teams?.filter((t) => t.organization_id === selectedOrganizationId)
-    : teams;
 
   return (
     <TooltipProvider>
@@ -571,17 +588,17 @@ export function KeyEditView({
           <FormField
             control={form.control}
             name="default_estimated_output_tokens"
-            label={labelWithHint("Estimated Output Tokens", estimateTooltip.estimate)}
+            label={labelWithHint("Estimated Output Tokens", estimateTooltips(isProxyAdmin).estimate)}
           >
             {({ ref: _ref, ...field }) => (
-              <NumericalInput {...field} value={field.value ?? ""} min={1} step={1} disabled={!canEditEstimates} />
+              <NumericalInput {...field} value={field.value ?? ""} min={1} step={1} disabled={!isProxyAdmin} />
             )}
           </FormField>
 
           <FormField
             control={form.control}
             name="default_estimated_output_tokens_per_model"
-            label={labelWithHint("Estimated Output Tokens Per Model", estimateTooltip.perModel)}
+            label={labelWithHint("Estimated Output Tokens Per Model", estimateTooltips(isProxyAdmin).perModel)}
           >
             {(field) => (
               <Textarea
@@ -589,7 +606,7 @@ export function KeyEditView({
                 value={(field.value as string | undefined) ?? ""}
                 rows={4}
                 placeholder='{"gpt-4": 4096}'
-                disabled={!canEditEstimates}
+                disabled={!isProxyAdmin}
               />
             )}
           </FormField>
@@ -793,34 +810,16 @@ export function KeyEditView({
             )}
           </FormField>
 
-          <FormField
+          <KeyTeamField
             control={form.control}
-            name="team_id"
-            label="Team ID"
-            description={hasProject ? "Team is locked because this key belongs to a project" : undefined}
-          >
-            {({ value, onChange, id }) => (
-              <Select
-                value={(value as string | null) ?? null}
-                onValueChange={(teamId: string | null) => handleTeamChange(onChange, teamId)}
-                disabled={hasProject}
-                items={Object.fromEntries(
-                  (visibleTeams ?? []).map((t) => [t.team_id, `${t.team_alias} (${t.team_id})`]),
-                )}
-              >
-                <SelectTrigger id={id} className="w-full">
-                  <SelectValue placeholder="Select team" />
-                </SelectTrigger>
-                <SelectContent>
-                  {visibleTeams?.map((t) => (
-                    <SelectItem key={t.team_id} value={t.team_id}>
-                      {`${t.team_alias} (${t.team_id})`}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </FormField>
+            teams={teams}
+            sourceTeamId={keyData.team_id}
+            organizationId={isDelegatedTeamEdit ? teamOrganizationId : selectedOrganizationId}
+            delegated={isDelegatedTeamEdit}
+            hasProject={hasProject}
+            userId={userID ?? ""}
+            onChange={handleTeamChange}
+          />
 
           {enableProjectsUI && hasProject && (
             <KeyProjectField

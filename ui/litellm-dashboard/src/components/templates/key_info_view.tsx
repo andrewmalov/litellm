@@ -196,6 +196,14 @@ export default function KeyInfoView({
 
       const currentKey = formValues.token;
       formValues.key = currentKey;
+      const teamChanged = typeof formValues.team_id === "string" && formValues.team_id !== currentKeyData.team_id;
+      const onlyTeamIsDirty = dirtyFields.length === 1 && dirtyFields[0] === "team_id";
+      const teamTransfer =
+        teamChanged &&
+        onlyTeamIsDirty &&
+        Object.keys(formValues).every((field) => ["key", "token", "team_id"].includes(field))
+          ? { key: currentKey, team_id: formValues.team_id }
+          : undefined;
 
       // Guard premium features
       if (!canEditGuardrails) {
@@ -370,7 +378,7 @@ export default function KeyInfoView({
         teamMembers: teamsData?.find((team) => team.team_id === currentKeyData.team_id)?.members_with_roles,
       };
       const editingMemberKeyAsTeamAdmin = isTeamAdminEditingMemberKey(memberKeyEditContext);
-      if (editingMemberKeyAsTeamAdmin) {
+      if (editingMemberKeyAsTeamAdmin && !teamTransfer) {
         const trimmed = teamAdminMemberKeyPayload(formValues, dirtyFields);
         if (trimmed.kind === "blocked") {
           toast.error(
@@ -381,7 +389,7 @@ export default function KeyInfoView({
         formValues = trimmed.payload;
       }
 
-      const newKeyValues = await keyUpdateCall(accessToken, formValues);
+      const newKeyValues = await keyUpdateCall(accessToken, teamTransfer ?? formValues);
 
       setCurrentKeyData((prevData) => (prevData ? { ...prevData, ...newKeyValues } : undefined));
       void queryClient.invalidateQueries({ queryKey: keyKeys.all });
@@ -531,6 +539,7 @@ export default function KeyInfoView({
   const lastConfiguredAt = currentKeyData.settings_updated_at || currentKeyData.created_at;
 
   const parentTeam = currentKeyData.team_id ? teamsData?.find((team) => team.team_id === currentKeyData.team_id) : null;
+  const editTeams = parentTeam?.organization_id && !isProxyAdminRole(userRole ?? "") ? teamsData : teams;
   const orgId = currentKeyData.organization_id || currentKeyData.org_id || parentTeam?.organization_id || "";
   const parentOrg = orgId ? organizations?.find((org) => org.organization_id === orgId) : null;
 
@@ -889,7 +898,7 @@ export default function KeyInfoView({
                   keyData={currentKeyData}
                   onCancel={() => setIsEditing(false)}
                   onSubmit={handleKeyUpdate}
-                  teams={teams}
+                  teams={editTeams}
                   accessToken={accessToken}
                   userID={userID}
                   userRole={userRole}

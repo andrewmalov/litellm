@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
-from typing import Final
+from typing import Final, Literal
 from types import SimpleNamespace
 import json
 from datetime import datetime, timedelta, timezone
@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 import inspect
 
@@ -21417,3 +21417,120 @@ async def test_updated_key_windows_preserve_explicit_inherited_reset_times() -> 
     )
     windows: Final = json.loads(result["budget_limits"])
     assert datetime.fromisoformat(windows[0]["reset_at"]) == reset
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "destination_org,source_role,destination_role,extra,rows_changed,status",
+    [
+        ("org-a", "admin", "admin", {}, 1, 200),
+        ("org-a", "admin", "admin", {}, 0, 409),
+        ("org-b", "admin", "admin", {}, 1, 403),
+        ("org-a", "user", "admin", {}, 1, 403),
+        ("org-a", "admin", "user", {}, 1, 403),
+        ("org-a", "admin", "admin", {"budget_limits": []}, 1, 403),
+        ("org-a", "admin", "admin", {"organization_id": "org-b"}, 1, 403),
+    ],
+)
+async def test_team_admin_moves_member_key_with_target_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    destination_org: str,
+    source_role: Literal["admin", "user"],
+    destination_role: Literal["admin", "user"],
+    extra: dict[str, object],
+    rows_changed: int,
+    status: int,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    token: Final = "deadbeef" * 8
+    reset: Final = datetime(2030, 1, 14, tzinfo=timezone.utc)
+    stored_key: Final = LiteLLM_VerificationToken(
+        token=token,
+        team_id="source",
+        org_id="org-a",
+        user_id="owner",
+        spend=23,
+        updated_at=datetime(2030, 1, 9, tzinfo=timezone.utc),
+        budget_limits=[{"budget_duration": "7d", "max_budget": 100, "reset_at": reset.isoformat()}],
+    )
+    target_policy: Final = (
+        {"budget_duration": "1d", "max_budget": 45},
+        {"budget_duration": "7d", "max_budget": 240},
+    )
+    source: Final = LiteLLM_TeamTableCachedObj(
+        team_id="source",
+        organization_id="org-a",
+        members_with_roles=[Member(user_id="caller", role=source_role)],
+        team_member_permissions=["/key/update"],
+    )
+    destination: Final = LiteLLM_TeamTableCachedObj(
+        team_id="destination",
+        organization_id=destination_org,
+        members_with_roles=[Member(user_id="caller", role=destination_role), Member(user_id="owner", role="user")],
+        metadata={"key_budget_policy": {"budget_limits": target_policy}},
+    )
+    teams: Final = {"source": source, "destination": destination}
+
+    async def load_team(team_id: str, **kwargs: object) -> LiteLLM_TeamTableCachedObj:
+        return teams[team_id]
+
+    table: Final = MagicMock()
+
+    async def read_transferred_key(**kwargs: object) -> LiteLLM_VerificationToken:
+        values: Final = table.update_many.call_args.kwargs["data"]
+        return LiteLLM_VerificationToken.model_validate({
+            **stored_key.model_dump(),
+            **values,
+            "budget_limits": json.loads(values["budget_limits"]),
+        })
+
+    async def update_rows(*, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        assert where == {
+            "token": token,
+            "team_id": stored_key.team_id,
+            "organization_id": stored_key.org_id,
+            "updated_at": stored_key.updated_at,
+        }
+        assert set(data) == {"team_id", "budget_limits", "settings_updated_at"}
+        return rows_changed
+
+    table.update_many = AsyncMock(side_effect=update_rows)
+    table.find_unique = AsyncMock(side_effect=read_transferred_key)
+    client: Final = MagicMock()
+    client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=stored_key)
+    client.tx.return_value.__aenter__.return_value = SimpleNamespace(litellm_verificationtoken=table)
+    client.jsonify_object.side_effect = dict
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[]))
+    monkeypatch.setattr(key_management_endpoints, "get_team_object", load_team)
+    monkeypatch.setattr(
+        "litellm.proxy.management_helpers.team_member_permission_checks.get_team_object",
+        load_team,
+    )
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    request: Final = Request({"type": "http", "method": "POST", "path": "/key/update"})
+    data: Final = UpdateKeyRequest.model_validate({"key": token, "team_id": "destination", **extra})
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="caller")
+
+    if status != 200:
+        with pytest.raises(ProxyException) as error:
+            await key_management_endpoints.update_key_fn(request, data, caller, None)
+        assert int(str(error.value.code)) == status
+        table.find_unique.assert_not_awaited()
+        if status == 403:
+            table.update_many.assert_not_awaited()
+        return
+
+    result: Final = await key_management_endpoints.update_key_fn(request, data, caller, None)
+    assert result["team_id"] == destination.team_id
+    assert result["org_id"] == stored_key.org_id
+    assert result["spend"] == stored_key.spend
+    windows: Final = result["budget_limits"]
+    assert [
+        {field: window[field] for field in ("budget_duration", "max_budget")}
+        for window in windows
+    ] == list(target_policy)
+    assert datetime.fromisoformat(windows[1]["reset_at"]) == reset

@@ -179,6 +179,8 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
   };
 });
 
+let dirtyFields: readonly string[] | undefined;
+
 // KeyEditView mock: triggers onSubmit with our injected form values
 vi.mock("./key_edit_view", async () => {
   const React = await import("react");
@@ -189,7 +191,7 @@ vi.mock("./key_edit_view", async () => {
       React.createElement(
         "button",
         {
-          onClick: () => props.onSubmit((globalThis as any).__TEST_FORM_VALUES ?? {}),
+          onClick: () => props.onSubmit((globalThis as any).__TEST_FORM_VALUES ?? {}, dirtyFields),
         },
         "Mock Submit",
       ),
@@ -251,9 +253,24 @@ const renderView = (premiumUser: boolean) => {
 beforeEach(() => {
   vi.clearAllMocks();
   (globalThis as any).__TEST_FORM_VALUES = undefined;
+  dirtyFields = undefined;
 });
 
 // ---- Tests ----
+it("passes a team-only patch to the key update API unchanged", async () => {
+  renderView(true);
+  fireEvent.click(screen.getByText("Settings"));
+  fireEvent.click(screen.getByText("Edit Settings"));
+  Object.assign(globalThis, { __TEST_FORM_VALUES: { token: "tok_123", team_id: "target" } });
+  dirtyFields = ["team_id"];
+
+  fireEvent.click(screen.getByText("Mock Submit"));
+
+  await waitFor(() =>
+    expect(keyUpdateCallMock).toHaveBeenCalledWith("access_abc", { key: "tok_123", team_id: "target" }),
+  );
+});
+
 describe("KeyInfoView handleKeyUpdate guardrails guard", () => {
   it("should remove guardrails & prompts for non-premium key owner without write access role", async () => {
     const keyDataWithOwner = { ...baseKeyData, user_id: "user_1" };

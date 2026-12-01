@@ -2695,7 +2695,9 @@ async def prepare_key_update_data(
         raw_windows: Final = non_default_values["budget_limits"]
         if raw_windows:
             initialized_windows: Final = _generate_budget_windows(key_window_entries(raw_windows))
-            non_default_values["budget_limits"] = json.dumps(tuple(dict(window) for window in initialized_windows or ()))
+            non_default_values["budget_limits"] = json.dumps(
+                tuple(dict(window) for window in initialized_windows or ())
+            )
         else:
             # [] / None clears the field; prisma-client-py has no DbNull
             # sentinel for Json? columns, so store the JSON literal null
@@ -3235,6 +3237,89 @@ async def _acting_as_team_admin_for_key_update(
     return True
 
 
+async def _delegated_key_transfer_windows(
+    data: UpdateKeyRequest,
+    existing: LiteLLM_VerificationToken,
+    caller: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    cache: UserApiKeyCache,
+    llm_router: Router | None,
+) -> tuple[BudgetLimitEntry, ...] | None:
+    if (
+        caller.user_role == LitellmUserRoles.PROXY_ADMIN
+        or existing.team_id is None
+        or "team_id" not in data.model_fields_set
+        or data.team_id == existing.team_id
+    ):
+        return None
+
+    source: Final = await get_team_object(
+        team_id=existing.team_id, prisma_client=prisma_client, user_api_key_cache=cache, check_db_only=True
+    )
+    destination: Final = (
+        await get_team_object(
+            team_id=data.team_id, prisma_client=prisma_client, user_api_key_cache=cache, check_db_only=True
+        )
+        if data.team_id
+        else None
+    )
+    source_org: Final = source.organization_id
+    destination_org: Final = destination.organization_id if destination is not None else None
+    key_org: Final = key_organization_id(existing)
+    if source_org is None and destination_org is None and key_org is None:
+        return None
+    if destination is None or source_org is None or source_org != destination_org or key_org not in (None, source_org):
+        raise HTTPException(403, "Keys can only be transferred between teams in the same organization")
+    if get_caller_team_role(source, caller) != "admin" or get_caller_team_role(destination, caller) != "admin":
+        raise HTTPException(403, "Only administrators of both teams can transfer this key")
+    if data.model_fields_set - {"key", "team_id"}:
+        raise HTTPException(403, "Submit the team change without other key changes")
+    if existing.project_id is not None:
+        raise HTTPException(400, "Detach the key from its project before changing teams")
+    if llm_router is None:
+        raise HTTPException(400, "An LLM router is required to validate a key transfer")
+
+    await validate_key_team_change(key=existing, team=destination, change_initiated_by=caller, llm_router=llm_router)
+    windows: Final = inherited_budget_windows(
+        team_id=destination.team_id,
+        team_metadata=policy_metadata(destination),
+        organization_metadata=None,
+        existing_windows=stored_key_window_entries(existing),
+        next_reset=get_key_budget_window_reset_time,
+    )
+    if windows is None:
+        raise HTTPException(400, "The destination team must have a key budget policy")
+    return windows
+
+
+async def _write_key_transfer(
+    prisma_client: PrismaClient,
+    key: str,
+    existing: LiteLLM_VerificationToken,
+    values: Mapping[str, object],
+) -> _KeyUpdateResult:
+    token: Final = hash_token_if_needed(key)
+    async with prisma_client.tx() as tx:
+        table: Final = cast(  # cast-ok: the transfer supplies valid Prisma filter and update columns
+            "TableActions[prisma_models.LiteLLM_VerificationToken]", tx.litellm_verificationtoken
+        )
+        changed: Final = await table.update_many(
+            where={
+                "token": token,
+                "team_id": existing.team_id,
+                "organization_id": key_organization_id(existing),
+                "updated_at": existing.updated_at,
+            },
+            data=with_settings_updated_at(prisma_client.jsonify_object(values)),
+        )
+        if changed != 1:
+            raise HTTPException(409, "The key changed during transfer. Reload it and try again")
+        updated: Final = await table.find_unique(where={"token": token}, include={"object_permission": True})
+        if updated is None:
+            raise HTTPException(409, "The transferred key could not be loaded")
+        return {"token": token, "data": updated.model_dump()}
+
+
 async def _validate_update_key_data(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -3663,15 +3748,24 @@ async def update_key_fn(
         key: Final = _resolve_token_to_update(data=data, existing_key_row=existing_key_row)
         data.key = key
 
-        await _validate_update_key_data(
+        transfer_windows: Final = await _delegated_key_transfer_windows(
             data=data,
-            existing_key_row=existing_key_row,
-            user_api_key_dict=user_api_key_dict,
+            existing=existing_key_row,
+            caller=user_api_key_dict,
+            prisma_client=_require_prisma_client(prisma_client),
+            cache=user_api_key_cache,
             llm_router=llm_router,
-            premium_user=premium_user,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
         )
+        if transfer_windows is None:
+            await _validate_update_key_data(
+                data=data,
+                existing_key_row=existing_key_row,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                premium_user=premium_user,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+            )
 
         await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=data)
 
@@ -3680,14 +3774,24 @@ async def update_key_fn(
         non_default_values: Final = await prepare_key_update_data(
             data=data, existing_key_row=existing_key_row, prisma_client=prisma_client, llm_router=llm_router
         )
+        transfer_values: Final = (
+            None
+            if transfer_windows is None
+            else MappingProxyType(
+                {
+                    "team_id": data.team_id,
+                    "budget_limits": json.dumps([window.model_dump(mode="json") for window in transfer_windows]),
+                }
+            )
+        )
 
         # Only validate key_alias format if it's actually being changed
         new_key_alias: Final = non_default_values.get("key_alias", None)
-        if new_key_alias != existing_key_row.key_alias:
+        if transfer_windows is None and new_key_alias != existing_key_row.key_alias:
             _validate_key_alias_format(key_alias=new_key_alias)
 
         await _enforce_unique_key_alias(
-            key_alias=non_default_values.get("key_alias", None),
+            key_alias=new_key_alias,
             prisma_client=prisma_client,
             existing_key_token=existing_key_row.token,
         )
@@ -3705,7 +3809,7 @@ async def update_key_fn(
             build_policy_request=lambda: _update_policy_request(
                 operation="update",
                 existing_key_row=existing_key_row,
-                non_default_values=non_default_values,
+                non_default_values=transfer_values if transfer_values is not None else non_default_values,
                 request=data,
             ),
         )
@@ -3720,17 +3824,35 @@ async def update_key_fn(
         )
         changed_by: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
         response: Final = (
-            await _update_key_row_with_soft_budget(
-                prisma_client=prisma_client,
-                key=key,
-                data=data,
-                non_default_values=update_values,
-                existing_key_row=existing_key_row,
-                changed_by=changed_by,
+            await _write_key_transfer(prisma_client, key, existing_key_row, transfer_values)
+            if transfer_values is not None
+            else (
+                await _update_key_row_with_soft_budget(
+                    prisma_client=prisma_client,
+                    key=key,
+                    data=data,
+                    non_default_values=update_values,
+                    existing_key_row=existing_key_row,
+                    changed_by=changed_by,
+                )
+                if "soft_budget" in data.model_fields_set
+                else await prisma_client.update_data(token=key, data=MappingProxyType({**update_values, "token": key}))
             )
-            if "soft_budget" in data.model_fields_set
-            else await prisma_client.update_data(token=key, data=MappingProxyType({**update_values, "token": key}))
         )
+
+        if transfer_windows is not None:
+            stored_durations: Final = frozenset(
+                window.budget_duration for window in stored_key_window_entries(existing_key_row)
+            )
+            await asyncio.gather(
+                *(
+                    proxy_server.invalidate_spend_counter(
+                        f"spend:key:{hash_token_if_needed(key)}:window:{window.budget_duration}"
+                    )
+                    for window in transfer_windows
+                    if window.budget_duration not in stored_durations
+                )
+            )
 
         # Delete - key from cache, since it's been updated!
         # key updated - a new model could have been added to this key. it should not block requests after this is done

@@ -2419,6 +2419,50 @@ describe("KeyEditView", () => {
       expect(onSubmitMock.mock.calls[0][0].allowed_passthrough_routes).toEqual(["/bria"]);
     });
 
+    it("submits only the team change for a team admin moving a key within the organization", async () => {
+      const onSubmit = vi.fn().mockResolvedValue(undefined);
+      const members = [{ user_id: "test-user", role: "admin" }];
+      renderWithProviders(
+        <KeyEditView
+          keyData={{ ...MOCK_KEY_DATA, team_id: "source", organization_id: "org" }}
+          teams={[
+            {
+              team_id: "source",
+              team_alias: "Source",
+              organization_id: "org",
+              members_with_roles: members,
+              models: [],
+            },
+            {
+              team_id: "target",
+              team_alias: "Target",
+              organization_id: "org",
+              members_with_roles: members,
+              models: [],
+            },
+            { team_id: "external", team_alias: "External", organization_id: "other", members_with_roles: members },
+            { team_id: "restricted", team_alias: "Restricted", organization_id: "org", members_with_roles: [] },
+          ]}
+          onCancel={() => {}}
+          onSubmit={onSubmit}
+          accessToken="test-token"
+          userID="test-user"
+          userRole="Internal User"
+          premiumUser={true}
+        />,
+      );
+
+      await userEvent.click(screen.getByLabelText("Team ID"));
+      const target = await screen.findByRole("option", { name: /Target/ });
+      expect(screen.queryByRole("option", { name: /External|Restricted/ })).not.toBeInTheDocument();
+      await userEvent.click(target);
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() =>
+        expect(onSubmit).toHaveBeenCalledWith({ token: MOCK_KEY_DATA.token, team_id: "target" }, ["team_id"]),
+      );
+    });
+
     it("carries a picked team into the payload", async () => {
       const onSubmitMock = vi.fn().mockResolvedValue(undefined);
       renderWithProviders(
