@@ -207,6 +207,7 @@ def _failed_health(health: Health, operation: Operation, policy: ErrorPolicy, no
             "retry_at": now + delay,
             "cycles": health.cycles + 1,
             "failed_at": now,
+            "rate_limited": policy.kind == "cooldown" and policy.shared_quota,
             "account_on_hold": policy.account_on_hold,
             "generation": operation.id,
             "success_since": None,
@@ -248,6 +249,7 @@ def record_dario_health(
                     h.model_copy(
                         update={
                             "status": "cooldown",
+                            "rate_limited": report.status == "rate_limited",
                             "generation": generation,
                             "retry_at": max(h.retry_at, report.retry_at)
                             if report.status == "rate_limited"
@@ -270,6 +272,7 @@ def record_dario_health(
                 h.model_copy(
                     update={
                         "status": "disabled",
+                        "rate_limited": False,
                         "account_on_hold": True,
                         "generation": generation,
                         "failed_at": report.observed_at,

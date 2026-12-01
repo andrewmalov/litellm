@@ -5,15 +5,17 @@ import os
 import uuid
 from pathlib import Path
 from time import time
-from typing import Final
+from typing import Final, cast, get_args
 
 from fastapi import FastAPI, Header, Response
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, generate_latest
 from redis.asyncio import Redis
 
-from .models import Admission, CatalogEntry, Failure, PoolConfig, RoutingCounters, Snapshot
+from .models import Admission, CatalogEntry, Failure, PoolConfig, RoutingCounters, RoutingRejectionReason, Snapshot
 from .state import _prune, _resource_available, catalog_is_current
 from .store import RedisPoolStore
+
+_ROUTING_REASONS: Final = cast(tuple[RoutingRejectionReason, ...], get_args(RoutingRejectionReason))
 
 
 def _catalog(snapshot: Snapshot, config: PoolConfig, model: str) -> tuple[CatalogEntry, ...]:
@@ -46,6 +48,9 @@ def render_metrics(snapshot: Snapshot, config: PoolConfig, now: float, tokens: i
     exhausted: Final = Counter(
         "exclusive_pool_endpoint_pool_exhausted", "Requests refused by pool admission", ("model",), registry=registry
     )
+    rejections: Final = Counter(
+        "exclusive_pool_routing_rejections", "Routing rejections by reason", ("model", "reason"), registry=registry
+    )
     labels: Final = ("model", "upstream_id", "role", "deployment")
     health: Final = Gauge(
         "exclusive_pool_upstream_status", "Health of configured upstreams", (*labels, "status"), registry=registry
@@ -76,6 +81,8 @@ def render_metrics(snapshot: Snapshot, config: PoolConfig, now: float, tokens: i
         counts: Final = next((c for c in current.routing_counters if c.model == model), RoutingCounters(model=model))
         transitions.labels(model).inc(counts.fallback_transitions)
         exhausted.labels(model).inc(counts.exhausted)
+        for reason in _ROUTING_REASONS:
+            rejections.labels(model, reason).inc(next((r.count for r in counts.rejections if r.reason == reason), 0))
         for entry in entries:
             status: Final = next(h for h in current.health if h.resource == entry.resource.id)
             values: Final = (model, entry.resource.upstream_id, entry.role, entry.resource.id)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import reduce
-from typing import Final, Literal
+from typing import Final
 
 from .models import (
     Admission,
@@ -19,6 +19,8 @@ from .models import (
     Resource,
     ResourceLimits,
     RoutingCounters,
+    RoutingRejection,
+    RoutingRejectionReason,
     Session,
     Snapshot,
 )
@@ -32,9 +34,12 @@ def unavailable() -> Failure:
     return Failure(code="routing_state_unavailable", status=503, message="Endpoint pool coordination is unavailable")
 
 
-def exhausted() -> Failure:
+def exhausted(reason: RoutingRejectionReason = "no_available_upstream") -> Failure:
     return Failure(
-        code="endpoint_pool_exhausted", status=503, message="Все основные и резервные эндпоинты заняты или недоступны"
+        code="endpoint_pool_exhausted",
+        status=503,
+        message="Все основные и резервные эндпоинты заняты или недоступны",
+        routing_reason=reason,
     )
 
 
@@ -190,46 +195,51 @@ def _ordered_primaries(state: Snapshot, config: PoolConfig) -> tuple[Resource, .
 
 def _choose(
     state: Snapshot, config: PoolConfig, request: Admission, session: Session | None, pinned: str | None, now: float
-) -> Resource | None:
+) -> Resource | RoutingRejectionReason:
     operations: Final = _active(state, request.client)
-    active: Final = any(in_flight(op, config, now) for op in operations)
-    if session is not None and session.resource is None and active:
-        return None
+    active_resources: Final = frozenset(op.resource for op in operations if in_flight(op, config, now))
     if pinned is not None:
         deployments: Final = config.upstream_deployments(pinned)
-        if any(in_flight(op, config, now) and op.resource not in deployments for op in operations):
-            return None
+        if active_resources - deployments or (session is not None and session.resource is None and active_resources):
+            return "server_binding"
         return next(
             (
                 r
                 for r in config.selectable
                 if r.id in deployments and _resource_available(state, config, r, request, now)
             ),
-            None,
+            "server_binding",
         )
+    if session is not None and session.resource is None and active_resources:
+        rate_limited: Final = any(
+            h.resource in active_resources and h.status == "cooldown" and h.rate_limited for h in state.health
+        )
+        if request.pin_upstream or (request.logical is None and not rate_limited):
+            return "active_operation"
     previous: Final = next((r for r in config.resources if session is not None and r.id == session.resource), None)
     prefer_primary: Final = (
         previous is not None and any(r.upstream_id == previous.upstream_id for r in config.fallbacks) and not operations
     )
     if previous is not None and not prefer_primary:
-        siblings: Final = tuple(r for r in config.selectable if r.upstream_id == previous.upstream_id)
+        siblings: Final = tuple(
+            r for r in config.selectable if r.upstream_id == previous.upstream_id and r.id in request.eligible
+        )
         selected: Final = next((r for r in siblings if _resource_available(state, config, r, request, now)), None)
         if selected is not None:
             return selected
+        if active_resources and (siblings or request.pin_upstream):
+            return "active_operation"
         sibling_ids: Final = frozenset(r.id for r in siblings)
-        if active or (
-            not _dario_unavailable(state, previous, now)
-            and any(h.status in ("ready", "probing") and h.resource in sibling_ids for h in state.health)
+        if not _dario_unavailable(state, previous, now) and any(
+            h.status in ("ready", "probing") and h.resource in sibling_ids for h in state.health
         ):
-            return None
-    return next(
-        (
-            r
-            for r in (*_ordered_primaries(state, config), *config.fallbacks)
-            if _resource_available(state, config, r, request, now)
-        ),
-        None,
+            return "assigned_upstream_unavailable"
+    candidates: Final = tuple(
+        r for r in (*_ordered_primaries(state, config), *config.fallbacks) if r.id in request.eligible
     )
+    if not candidates:
+        return "no_eligible_deployment"
+    return next((r for r in candidates if _resource_available(state, config, r, request, now)), "no_available_upstream")
 
 
 def catalog_is_current(state: Snapshot, config: PoolConfig, now: float) -> bool:
@@ -238,19 +248,36 @@ def catalog_is_current(state: Snapshot, config: PoolConfig, now: float) -> bool:
     )
 
 
-def _count_routing(state: Snapshot, model: str | None, field: Literal["fallback_transitions", "exhausted"]) -> Snapshot:
+def _count_routing(
+    state: Snapshot, model: str | None, *, fallback_transition: bool = False, failure: Failure | None = None
+) -> Snapshot:
     if model is None:
         return state
-    previous: Final = next((counter for counter in state.routing_counters if counter.model == model), None)
-    counter: Final = previous or RoutingCounters(model=model)
-    return state.model_copy(
+    counter: Final = next((c for c in state.routing_counters if c.model == model), RoutingCounters(model=model))
+    reason: Final = failure.routing_reason if failure else None
+    previous: Final = next((r.count for r in counter.rejections if r.reason == reason), 0)
+    rejections: Final = (
+        (
+            *tuple(r for r in counter.rejections if r.reason != reason),
+            RoutingRejection(reason=reason, count=previous + 1),
+        )
+        if reason is not None
+        else counter.rejections
+    )
+    updated: Final = counter.model_copy(
         update={
-            "routing_counters": (
-                *tuple(item for item in state.routing_counters if item.model != model),
-                counter.model_copy(update={field: getattr(counter, field) + 1}),
-            )
+            "fallback_transitions": counter.fallback_transitions + int(fallback_transition),
+            "exhausted": counter.exhausted + int(failure is not None and failure.code == "endpoint_pool_exhausted"),
+            "rejections": rejections,
         }
     )
+    return state.model_copy(
+        update={"routing_counters": (*tuple(c for c in state.routing_counters if c.model != model), updated)}
+    )
+
+
+def _routing_denied(state: Snapshot, config: PoolConfig, model: str | None, failure: Failure) -> Denied:
+    return Denied(state=_count_routing(state, _routing_model(config, model), failure=failure), failure=failure)
 
 
 def _routing_model(config: PoolConfig, model: str | None) -> str | None:
@@ -282,11 +309,13 @@ def _reference_routing_failure(
     ):
         return Failure(
             code="pool_reference_upstream_busy",
+            routing_reason="server_binding",
             status=503,
             message="Аккаунт, к которому привязаны серверные данные этого диалога, сейчас занят. Повторите запрос позже.",
         )
     return Failure(
         code="pool_reference_upstream_unavailable",
+        routing_reason="server_binding",
         status=409,
         message="Аккаунт, к которому привязаны серверные данные этого диалога, недоступен. "
         "Начните новый диалог, чтобы продолжить работу.",
@@ -308,10 +337,13 @@ def acquire(state: Snapshot, config: PoolConfig, request: Admission, now: float)
     pin: Final = _dialogue_pin(session, request.dialogue) if request.requires_binding else None
     pinned: Final = pin.upstream if pin is not None else None
     if request.requires_binding and pinned is None:
-        return Denied(
-            state=state,
-            failure=Failure(
+        return _routing_denied(
+            state,
+            config,
+            request.model,
+            Failure(
                 code="pool_reference_binding_required",
+                routing_reason="server_binding",
                 status=409,
                 message="Не удалось найти исходный аккаунт для серверных данных этого диалога. "
                 "Начните новый диалог, чтобы продолжить работу.",
@@ -332,11 +364,11 @@ def acquire(state: Snapshot, config: PoolConfig, request: Admission, now: float)
             ),
         )
     resource: Final = _choose(current, config, request, session, pinned, now)
-    if resource is None:
-        if pinned is not None:
-            return Denied(state=state, failure=_reference_routing_failure(current, config, request, pinned, now))
-        model: Final = _routing_model(config, request.model)
-        return Denied(state=_count_routing(state, model, "exhausted"), failure=exhausted())
+    if not isinstance(resource, Resource):
+        failure: Final = (
+            _reference_routing_failure(current, config, request, pinned, now) if pinned else exhausted(resource)
+        )
+        return _routing_denied(state, config, request.model, failure)
     fallback_transition: Final = (
         config.is_fallback(resource.id)
         and (session is None or session.resource is None or not config.is_fallback(session.resource))
@@ -445,7 +477,7 @@ def reserve_counted_tokens(
             ),
         )
     if not has_capacity(remaining, config, f"resource:{resource.scope}", resource.limits, tokens, now, operation):
-        return Denied(state=_count_routing(state, _routing_model(config, model), "exhausted"), failure=exhausted())
+        return _routing_denied(state, config, model, exhausted("upstream_token_capacity"))
     return Granted(
         resource=active.resource,
         operation=active.id,
@@ -492,12 +524,15 @@ def start(state: Snapshot, operation: str, now: float, config: PoolConfig | None
     ):
         return state
     if active.pending_pin is not None and not any(
-        s.client == active.client and s.generation == active.generation and s.resource is not None
+        s.client == active.client
+        and s.generation == active.generation
+        and s.resource is not None
+        and (config is None or s.resource in config.upstream_deployments(active.pending_pin))
         for s in state.sessions
     ):
         return state
     counted: Final = (
-        state if active.started else _count_routing(state, active.fallback_transition_model, "fallback_transitions")
+        state if active.started else _count_routing(state, active.fallback_transition_model, fallback_transition=True)
     )
     return counted.model_copy(
         update={
@@ -628,7 +663,9 @@ def _successful_health(
         and operation.started
         and health.generation == operation.health_generation
     ):
-        return health.model_copy(update={"status": "ready", "success_since": now, "capacity": None, "retry_at": 0})
+        return health.model_copy(
+            update={"status": "ready", "success_since": now, "capacity": None, "retry_at": 0, "rate_limited": False}
+        )
     if health.status != "ready":
         return health
     successful_since: Final = health.success_since if health.success_since is not None else now

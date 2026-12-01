@@ -78,7 +78,7 @@ class Rig:
 def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
     mode: Final = request.param if hasattr(request, "param") else False
     dynamic: Final = mode is True
-    provider: Final = "anthropic" if mode == "anthropic" else "openai"
+    provider: Final = "anthropic" if mode in ("anthropic", "anthropic-parallel") else "openai"
     marker: Final = uuid.uuid4().hex
     config: Final = PoolConfig(
         pool_id=f"pool-{marker}",
@@ -86,7 +86,7 @@ def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
         models=(f"exclusive-{marker}",),
         primaries=(Resource(id=f"a-{marker}", upstream_id="a"), Resource(id=f"b-{marker}", upstream_id="b")),
         fallback=Resource(id=f"f-{marker}", upstream_id="f", limits=Limits(parallel=2)),
-        client_limits=Limits(parallel=1),
+        client_limits=Limits(parallel=2 if mode == "anthropic-parallel" else 1),
         heartbeat_seconds=0.1,
         heartbeat_timeout=1,
     )
@@ -440,6 +440,37 @@ def test_dario_local_429_switches_upstream_within_the_request(
         if surface == "stream":
             assert "message_stop" in response.text
     finally:
+        rig.proxy.post("/key/delete", {"keys": [key]})
+
+
+@pytest.mark.parametrize("rig", ["anthropic-parallel"], indirect=True)
+def test_dario_local_429_switches_while_another_stream_is_running(rig: Rig) -> None:
+    key: Final = str(rig.proxy.post("/key/generate", {"models": list(rig.config.models)})["key"])
+    try:
+        with rig.proxy.client.stream(
+            "POST",
+            "/v1/messages?beta=true",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": rig.config.models[0],
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 16,
+                "stream": True,
+            },
+        ) as streamed:
+            assert streamed.status_code == 200
+            lines: Final = streamed.iter_lines()
+            assert next(line for line in lines if line.startswith("data: "))
+            assert rig.calls.get(timeout=5) == rig.config.primaries[0].id
+            reply: Final = rig.messages(key, "device", messages=[{"role": "user", "content": "quota-fixture"}])
+            assert reply.status_code == 200, reply.text
+            assert reply.headers["x-litellm-model-id"] == rig.config.primaries[1].id
+            assert tuple(rig.calls.get(timeout=5) for _ in range(2)) == tuple(r.id for r in rig.config.primaries)
+            assert rig.calls.empty()
+            rig.stream_release.set()
+            assert any(line == "event: message_stop" for line in lines)
+    finally:
+        rig.stream_release.set()
         rig.proxy.post("/key/delete", {"keys": [key]})
 
 

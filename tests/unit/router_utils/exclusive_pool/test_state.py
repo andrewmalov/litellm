@@ -289,7 +289,9 @@ def test_pinned_account_only_blocks_replay_of_server_references() -> None:
     assert denied.failure.code == "pool_reference_upstream_unavailable"
     assert denied.failure.status == 409
     assert "Начните новый диалог" in denied.failure.message
-    assert denied.state == moved.state
+    assert denied.state.sessions == moved.state.sessions
+    assert denied.state.operations == moved.state.operations
+    assert denied.state.routing_counters[0].rejections[0].reason == "server_binding"
     expired: Final = acquire(
         broken, cfg, request("one", operation="late").model_copy(update={"requires_binding": True}), now=1000
     )
@@ -353,7 +355,9 @@ def test_reference_to_a_busy_upstream_can_be_retried_after_the_current_request()
     assert isinstance(refused, Denied) and refused.failure.code == "pool_reference_upstream_busy"
     assert refused.failure.status == 503
     assert "Повторите запрос позже" in refused.failure.message
-    assert refused.state == alternate.state
+    assert refused.state.sessions == alternate.state.sessions
+    assert refused.state.operations == alternate.state.operations
+    assert refused.state.routing_counters[0].rejections[0].reason == "server_binding"
     settled: Final = complete(start(alternate.state, "other", now=2), cfg, "other", now=4)
     accepted: Final = acquire(settled, cfg, prior_dialogue, now=5)
     assert isinstance(accepted, Granted) and accepted.resource == "a"
@@ -526,4 +530,52 @@ def test_pool_metrics_track_capacity_and_routing_outcomes() -> None:
     assert 'exclusive_pool_fallback_available{model="model"} 1' in metrics
     assert 'exclusive_pool_fallback_transitions_total{model="model"} 1' in metrics
     assert 'exclusive_pool_endpoint_pool_exhausted_total{model="model"} 1' in metrics
+    assert 'exclusive_pool_routing_rejections_total{model="model",reason="no_available_upstream"} 1' in metrics
     assert 'exclusive_pool_primary_available{model="model"} 2' in render_metrics(refused.state, cfg, 903, 10)
+
+
+@pytest.mark.parametrize("retry_same_request", [False, True])
+def test_rate_limited_parallel_request_can_move_while_original_stream_is_active(retry_same_request: bool) -> None:
+    from litellm.router_utils.exclusive_pool.recovery import ErrorPolicy, fail
+
+    cfg: Final = config()
+    first: Final = acquire(empty_state(cfg), cfg, request("one", operation="stream"), now=0)
+    running: Final = start(first.state, "stream", now=0)
+    second: Final = acquire(running, cfg, request("one", operation="limited"), now=1)
+    assert isinstance(second, Granted) and second.resource == "a"
+    parked: Final = fail(
+        start(second.state, "limited", now=1),
+        cfg,
+        "limited",
+        ErrorPolicy(kind="cooldown", confirmed_end=True, shared_quota=True, unsent=True, base_seconds=30),
+        now=2,
+        jitter=0,
+    )
+    new_request: Final = request("one", operation="next")
+    retry: Final = (
+        new_request.model_copy(update={"logical": "limited", "eligible": ("b", "f")})
+        if retry_same_request
+        else new_request
+    )
+    switched: Final = acquire(parked, cfg, retry, now=3)
+    assert isinstance(switched, Granted) and switched.resource == "b"
+    assert {(op.id, op.resource) for op in switched.state.operations} == {("stream", "a"), ("next", "b")}
+    limited: Final = acquire(switched.state, cfg, request("one", operation="third"), now=4)
+    assert isinstance(limited, Denied) and limited.failure.code == "client_rate_limit_exceeded"
+    finished: Final = complete(switched.state, cfg, "stream", now=5)
+    assert finished.sessions[0].resource == "b"
+    assert next(h for h in finished.health if h.resource == "a").status == "cooldown"
+
+
+@pytest.mark.parametrize("with_active_request", [False, True])
+def test_key_can_move_when_its_upstream_has_no_eligible_deployment(with_active_request: bool) -> None:
+    cfg: Final = config()
+    first: Final = acquire(empty_state(cfg), cfg, request("one"), now=0)
+    started: Final = start(first.state, "one", now=0)
+    current: Final = started if with_active_request else complete(started, cfg, "one", now=1)
+    different_model: Final = request("one", operation="new-model").model_copy(update={"eligible": ("b", "f")})
+    outcome: Final = acquire(current, cfg, different_model, now=2)
+    assert isinstance(outcome, Granted) and outcome.resource == "b"
+    assert {op.id for op in outcome.state.operations} == (
+        {"one", "new-model"} if with_active_request else {"new-model"}
+    )

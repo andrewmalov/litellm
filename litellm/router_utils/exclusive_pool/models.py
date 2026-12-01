@@ -148,6 +148,16 @@ def _same_upstream_policy(resource: Resource, resources: tuple[Resource, ...]) -
     )
 
 
+RoutingRejectionReason: TypeAlias = Literal[
+    "active_operation",
+    "no_eligible_deployment",
+    "assigned_upstream_unavailable",
+    "no_available_upstream",
+    "upstream_token_capacity",
+    "server_binding",
+]
+
+
 class Failure(FrozenModel):
     code: Literal[
         "endpoint_pool_exhausted",
@@ -163,6 +173,7 @@ class Failure(FrozenModel):
     status: int
     message: str
     retry_after: int = 0
+    routing_reason: RoutingRejectionReason | None = None
 
 
 class DialoguePin(FrozenModel):
@@ -223,6 +234,7 @@ class Health(FrozenModel):
     generation: str = "initial"
     success_since: float | None = None
     failed_at: float | None = None
+    rate_limited: bool = False
     account_on_hold: bool = False
     capacity: int | None = None
 
@@ -242,10 +254,16 @@ class CatalogEntry(FrozenModel):
     active: bool = True
 
 
+class RoutingRejection(FrozenModel):
+    reason: RoutingRejectionReason
+    count: int
+
+
 class RoutingCounters(FrozenModel):
     model: str
     fallback_transitions: int = 0
     exhausted: int = 0
+    rejections: tuple[RoutingRejection, ...] = ()
 
 
 class Snapshot(FrozenModel):

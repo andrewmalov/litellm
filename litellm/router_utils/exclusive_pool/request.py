@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 from collections.abc import Mapping
 from typing import Annotated, Final, NoReturn
 
@@ -11,6 +12,8 @@ from litellm.proxy._types import ProxyException
 from litellm.types.utils import CallTypes, ModelResponseStream
 
 from .models import Failure, FrozenModel, Limits
+
+_LOGGER: Final = logging.getLogger(__name__)
 
 TICKET_KEY: Final = "exclusive_endpoint_pool"
 ANTHROPIC_SERVER_REFERENCE_BLOCKS: Final = frozenset(
@@ -219,6 +222,8 @@ class PoolProxyException(ProxyException):
 
 
 def raise_public(failure: Failure) -> NoReturn:
+    if failure.routing_reason is not None:
+        _LOGGER.warning("Exclusive pool routing rejected: code=%s reason=%s", failure.code, failure.routing_reason)
     raise PoolProxyException(failure)
 
 

@@ -122,7 +122,7 @@ def test_removing_the_current_model_retains_the_lease_on_sibling_models() -> Non
     assert isinstance(other, Granted) and other.resource == "b-haiku"
 
 
-def test_missing_model_does_not_move_a_healthy_client_to_another_upstream() -> None:
+def test_missing_model_moves_the_key_to_an_upstream_that_offers_it() -> None:
     config: Final = _config()
     rows: Final = (_upstream_rows("a")[0], *_upstream_rows("b"))
     snapshot: Final = _reconcile(empty_state(config), config, rows, 1)
@@ -130,8 +130,7 @@ def test_missing_model_does_not_move_a_healthy_client_to_another_upstream() -> N
     assert isinstance(first, Granted) and first.resource == "a-opus"
     ended: Final = complete(first.state, config.resolve(first.state), "first", 3)
     switch: Final = _admit(ended, "one", "sonnet", "switch", 4)
-    assert not isinstance(switch, Granted)
-    assert switch.state.sessions == ended.sessions
+    assert isinstance(switch, Granted) and switch.resource == "b-sonnet"
 
 
 def test_fallback_models_share_one_physical_reserve() -> None:
