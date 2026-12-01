@@ -15,7 +15,9 @@ Endpoints for /organization operations
 
 #### ORGANIZATION MANAGEMENT ####
 
+from calendar import monthrange
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -30,7 +32,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -44,7 +46,13 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
-from litellm.proxy.common_utils.timezone_utils import budget_schedule_updates
+from litellm.proxy.common_utils.organization_subscription import (
+    MOSCOW,
+    next_subscription_expiry,
+    subscription_expired,
+    to_utc,
+)
+from litellm.proxy.common_utils.timezone_utils import budget_schedule_updates, get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
@@ -202,6 +210,7 @@ class _ObjectPermissionTxClient(Protocol):
 
 class _BudgetTxClient(Protocol):
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> "PrismaBudgetTable | None": ...
+    async def update_many(self, data: Mapping[str, object], where: Mapping[str, object]) -> int: ...
 
 
 class _TransactionTables(Protocol):
@@ -213,6 +222,8 @@ class _TransactionTables(Protocol):
 
     @property
     def litellm_organizationtable(self) -> "_OrganizationTableClient": ...
+
+    async def execute_raw(self, query: str, *args: object) -> int: ...
 
 
 class _TransactionManager(Protocol):
@@ -813,6 +824,9 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
+    if budget_fields and existing_organization_row.subscription_expires_at is not None:
+        _guard_subscription_budget_patch(user_api_key_dict, budget_fields)
+
     if budget_fields and existing_organization_row.budget_id:
         await update_budget(
             budget_obj=BudgetNewRequest.model_validate(
@@ -972,6 +986,8 @@ async def update_organization_v2(
     field_values: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump())
     present_fields: Final = data.model_fields_set
     budget_updates: Final = {field: field_values[field] for field in present_fields if field in _BUDGET_SETTABLE_FIELDS}
+    if budget_updates and existing_organization_row.subscription_expires_at is not None:
+        _guard_subscription_budget_patch(user_api_key_dict, budget_updates)
     org_column_updates: Final[Mapping[str, object]] = {
         **{field: field_values[field] for field in present_fields if field in _ORG_COLUMN_FIELDS},
         **({"metadata": data.metadata or {}} if "metadata" in present_fields else {}),
@@ -1027,6 +1043,8 @@ async def update_organization_v2(
             include={"members": True, "teams": True, "litellm_budget_table": True},
         )
 
+    if budget_updates and existing_organization_row.subscription_expires_at is not None:
+        await _evict_subscription_cache(organization_id)
     return response
 
 
@@ -1123,6 +1141,7 @@ class OrganizationBudgetSummary(BaseModel):
     budget_duration: str | None
     budget_reset_day: int | None
     budget_reset_at: datetime | None
+    subscription_expired: bool
 
 
 class OrganizationBudgetSummaryResponse(BaseModel):
@@ -1134,15 +1153,17 @@ class OrganizationBudgetSummaryResponse(BaseModel):
 def _organization_budget_summary(row: "PrismaOrganizationTable") -> OrganizationBudgetSummary:
     budget: Final = row.litellm_budget_table
     maximum: Final = budget.max_budget if budget is not None else None
+    expired: Final = subscription_expired(row.subscription_expires_at, datetime.now(timezone.utc))
     return OrganizationBudgetSummary(
         organization_id=row.organization_id,
         organization_alias=row.organization_alias,
         max_budget=maximum,
         spend=row.spend,
-        remaining_budget=max(0.0, maximum - row.spend) if maximum is not None else None,
+        remaining_budget=(0.0 if expired else max(0.0, maximum - row.spend)) if maximum is not None else None,
         budget_duration=budget.budget_duration if budget is not None else None,
         budget_reset_day=budget.budget_reset_day if budget is not None else None,
         budget_reset_at=budget.budget_reset_at if budget is not None else None,
+        subscription_expired=expired,
     )
 
 
@@ -1165,6 +1186,164 @@ async def organization_budget_summary(
         include={"litellm_budget_table": True},
     )
     return OrganizationBudgetSummaryResponse(organizations=tuple(_organization_budget_summary(row) for row in rows))
+
+
+class SubscriptionRenewalRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    expected_expiry: AwareDatetime
+
+
+class OrganizationSubscription(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    expires_at: datetime
+
+
+def _require_subscription_operator(auth: UserAPIKeyAuth) -> None:
+    if auth.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Proxy administrator required")
+
+
+def _guard_subscription_budget_patch(auth: UserAPIKeyAuth, updates: Mapping[str, object]) -> None:
+    _require_subscription_operator(auth)
+    if "budget_duration" in updates or "budget_reset_day" in updates:
+        raise HTTPException(status_code=409, detail="Subscription budgets reset weekly")
+
+
+async def _evict_subscription_cache(organization_id: str) -> None:
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    await evict_and_broadcast(
+        cache_keys=(
+            f"org_id:{organization_id}",
+            f"org_id:{organization_id}:with_budget",
+            f"org_id:{organization_id}:with_budget:last_known",
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+
+
+@router.post("/organization/{organization_id}/subscription", response_model=OrganizationSubscription)
+async def enable_organization_subscription(
+    organization_id: str,
+    auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> OrganizationSubscription:
+    from litellm.proxy.proxy_server import invalidate_spend_counter, prisma_client
+
+    _require_subscription_operator(auth)
+    if prisma_client is None:
+        raise HTTPException(status_code=500, detail="No db connected")
+    organizations: Final = OrganizationRepository(prisma_client).table
+    org: Final = await organizations.find_unique(
+        where={"organization_id": organization_id}, include={"litellm_budget_table": True}
+    )
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    if org.subscription_expires_at is not None:
+        await _evict_subscription_cache(organization_id)
+        return OrganizationSubscription(expires_at=to_utc(org.subscription_expires_at))
+    budget: Final = org.litellm_budget_table
+    now: Final = datetime.now(timezone.utc)
+    if (
+        budget is None
+        or budget.budget_duration not in ("1mo", "30d", "monthly")
+        or budget.max_budget is None
+        or budget.max_budget <= 0
+        or budget.budget_reset_at is None
+        or subscription_expired(budget.budget_reset_at, now)
+    ):
+        raise HTTPException(status_code=409, detail="Organization needs an active monthly budget")
+    other: Final = await organizations.find_first(
+        where={"budget_id": org.budget_id, "organization_id": {"not": organization_id}}
+    )
+    if other is not None:
+        raise HTTPException(status_code=409, detail="Organization budget is shared")
+    expires_at: Final = to_utc(budget.budget_reset_at)
+    billing_day: Final = budget.budget_reset_day or expires_at.astimezone(MOSCOW).day
+    weekly_reset: Final = to_utc(get_budget_reset_time("7d"))
+    week_start: Final = weekly_reset - timedelta(days=7)
+    previous_month: Final = expires_at.astimezone(MOSCOW).replace(day=1) - timedelta(days=1)
+    month_start: Final = previous_month.replace(
+        day=min(billing_day, monthrange(previous_month.year, previous_month.month)[1])
+    )
+    tx_manager: Final[_TransactionManager] = prisma_client.db.tx()
+    async with tx_manager as tx:
+        updated: Final = await tx.litellm_budgettable.update_many(
+            where={
+                "budget_id": org.budget_id,
+                "budget_duration": budget.budget_duration,
+                "max_budget": budget.max_budget,
+                "budget_reset_at": budget.budget_reset_at,
+            },
+            data={
+                "max_budget": budget.max_budget / 4,
+                "budget_duration": "7d",
+                "budget_reset_day": None,
+                "budget_reset_at": weekly_reset,
+            },
+        )
+        if updated != 1:
+            raise HTTPException(status_code=409, detail="Budget changed. Retry the conversion")
+        await tx.execute_raw(
+            '''
+            UPDATE "LiteLLM_OrganizationTable" AS org
+            SET "spend" = GREATEST(0, org."spend" - COALESCE((
+                SELECT SUM(CASE
+                    WHEN log."startTime" < ($3::timestamptz AT TIME ZONE 'UTC') THEN log."spend"
+                    ELSE -log."spend"
+                END)
+                FROM "LiteLLM_SpendLogs" AS log
+                WHERE log."organization_id" = org."organization_id"
+                  AND log."startTime" >= LEAST($2::timestamptz, $3::timestamptz) AT TIME ZONE 'UTC'
+                  AND log."startTime" < GREATEST($2::timestamptz, $3::timestamptz) AT TIME ZONE 'UTC'
+            ), 0))
+            WHERE org."organization_id" = $1
+            ''',
+            organization_id,
+            to_utc(month_start),
+            to_utc(week_start),
+        )
+        await tx.litellm_organizationtable.update(
+            where={"organization_id": organization_id},
+            data={"subscription_expires_at": expires_at, "subscription_billing_day": billing_day},
+        )
+    await invalidate_spend_counter(f"spend:org:{organization_id}")
+    await _evict_subscription_cache(organization_id)
+    return OrganizationSubscription(expires_at=expires_at)
+
+
+@router.post("/organization/{organization_id}/subscription/renew", response_model=OrganizationSubscription)
+async def renew_organization_subscription(
+    organization_id: str,
+    request: SubscriptionRenewalRequest,
+    auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> OrganizationSubscription:
+    from litellm.proxy.proxy_server import prisma_client
+
+    _require_subscription_operator(auth)
+    if prisma_client is None:
+        raise HTTPException(status_code=500, detail="No db connected")
+    organizations: Final = OrganizationRepository(prisma_client).table
+    org: Final = await organizations.find_unique(where={"organization_id": organization_id})
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    expires_at: Final = org.subscription_expires_at
+    if expires_at is None or org.subscription_billing_day is None:
+        raise HTTPException(status_code=409, detail="Organization has no subscription")
+    if to_utc(expires_at) != request.expected_expiry:
+        raise HTTPException(status_code=409, detail="Subscription period already changed")
+    new_expiry, billing_day = next_subscription_expiry(
+        expires_at, org.subscription_billing_day, datetime.now(timezone.utc).replace(microsecond=0)
+    )
+    updated: Final = await organizations.update_many(
+        where={"organization_id": organization_id, "subscription_expires_at": expires_at},
+        data={"subscription_expires_at": new_expiry, "subscription_billing_day": billing_day},
+    )
+    if updated != 1:
+        raise HTTPException(status_code=409, detail="Subscription period already changed")
+    await _evict_subscription_cache(organization_id)
+    return OrganizationSubscription(expires_at=new_expiry)
 
 
 @router.get(

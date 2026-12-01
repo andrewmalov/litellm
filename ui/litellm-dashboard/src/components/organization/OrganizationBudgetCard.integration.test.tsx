@@ -11,11 +11,11 @@ vi.mock("@/components/networking", () => ({
 const organization = {
   organization_id: "org-a",
   organization_alias: "Тестовая организация",
-  max_budget: 1000,
+  max_budget: 250,
   spend: 125.5,
-  remaining_budget: 874.5,
-  budget_duration: "1mo",
-  budget_reset_day: 16,
+  remaining_budget: 124.5,
+  budget_duration: "7d",
+  budget_reset_day: null,
   budget_reset_at: "2030-12-15T21:00:00Z",
 };
 
@@ -48,9 +48,9 @@ describe("organization budget for a dashboard member", () => {
     fetchMock.mockResolvedValue(response());
     renderCard();
     expect(await screen.findByText("Тестовая организация")).toBeInTheDocument();
-    expect(screen.getByText("Месячный лимит")).toBeInTheDocument();
-    expect(screen.getByText("125,50 USD")).toBeInTheDocument();
-    expect(screen.getByText("874,50 USD")).toBeInTheDocument();
+    expect(screen.getByText("Недельный лимит")).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "49.8");
+    expect(screen.getByText("Осталось 124,50 из 250,00 USD")).toBeInTheDocument();
     expect(screen.getByText(/Бюджет обновится:/)).toBeInTheDocument();
     expect(screen.getByText("16.12.2030, 00:00:00 МСК")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
@@ -65,8 +65,7 @@ describe("organization budget for a dashboard member", () => {
     fetchMock.mockResolvedValue(response([{ ...organization, max_budget: 0, spend: 1, remaining_budget: 0 }]));
     renderCard();
     expect(await screen.findByText("Запросы заблокированы: бюджет исчерпан")).toBeInTheDocument();
-    expect(screen.getByText("1,00 USD")).toBeInTheDocument();
-    expect(screen.getAllByText("0,00 USD")).toHaveLength(2);
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
   });
 
   it("preserves unlimited and disabled schedule states without a monthly label", async () => {
@@ -85,16 +84,17 @@ describe("organization budget for a dashboard member", () => {
     );
     renderCard();
     expect(await screen.findByText("Автоматический сброс не настроен")).toBeInTheDocument();
-    expect(screen.getAllByText("Без лимита")).toHaveLength(2);
+    expect(screen.getByText("Без лимита")).toBeInTheDocument();
     expect(screen.queryByText("Месячный лимит")).not.toBeInTheDocument();
     expect(screen.queryByText(/Запросы заблокированы/)).not.toBeInTheDocument();
   });
 
-  it("does not call another budget period monthly", async () => {
-    fetchMock.mockResolvedValue(response([{ ...organization, budget_duration: "7d" }]));
+  it("shows expiry and zero usable balance even when weekly credit remains", async () => {
+    fetchMock.mockResolvedValue(response([{ ...organization, subscription_expired: true }]));
     renderCard();
-    expect(await screen.findByText("Лимит (7d)")).toBeInTheDocument();
-    expect(screen.queryByText("Месячный лимит")).not.toBeInTheDocument();
+    expect(await screen.findByText(/Срок действия закончился/)).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
+    expect(screen.queryByText(/Бюджет обновится/)).not.toBeInTheDocument();
   });
 
   it("shows loading and an API error instead of a zero balance", async () => {
@@ -134,7 +134,7 @@ describe("organization budget for a dashboard member", () => {
       focusManager.setFocused(true);
     });
     await waitFor(() => expect(screen.queryByText("Тестовая организация")).not.toBeInTheDocument());
-    expect(screen.queryByText("Бюджет организации")).not.toBeInTheDocument();
+    expect(screen.queryByText("Недельный лимит")).not.toBeInTheDocument();
   });
 
   it("refreshes every minute and surfaces a refresh error", async () => {
@@ -152,6 +152,6 @@ describe("organization budget for a dashboard member", () => {
       await vi.advanceTimersByTimeAsync(10);
     });
     expect(screen.getByRole("alert")).toHaveTextContent("Не удалось загрузить бюджет организации");
-    expect(screen.queryByText("874,50 USD")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Осталось 124,50/)).not.toBeInTheDocument();
   });
 });

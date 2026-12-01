@@ -149,6 +149,8 @@ model LiteLLM_OrganizationTable {
 		organization_id String @id @default(uuid())
     organization_alias  String
     budget_id String
+    subscription_expires_at DateTime?
+    subscription_billing_day Int?
     metadata  Json  @default("{}")
     models     String[]
     spend      Float    @default(0.0)

@@ -15,6 +15,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
@@ -103,6 +104,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
+from litellm.proxy.common_utils.organization_subscription import subscription_expired
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -6742,6 +6744,15 @@ async def organization_max_budget_check(
 
     if org_table is None:
         return
+
+    if subscription_expired(org_table.subscription_expires_at, datetime.now(timezone.utc)):
+        raise litellm.BudgetExceededError(
+            current_cost=org_table.spend,
+            max_budget=0,
+            message="The organization's subscription has expired. Contact your operator to renew it.",
+            entity_type=Litellm_EntityType.ORGANIZATION.value,
+            entity_id=org_id,
+        )
 
     carry_organization_budget_state(valid_token=valid_token, org_table=org_table)
 

@@ -7337,6 +7337,7 @@ async def test_budget_checks_only_run_on_llm_api_routes(scope, route, expect_blo
 
     org_table = MagicMock()
     org_table.spend = 999.0
+    org_table.subscription_expires_at = None
     org_table.litellm_budget_table = MagicMock()
     org_table.litellm_budget_table.max_budget = 10.0
 
@@ -7416,6 +7417,34 @@ async def test_organization_budget_check_carries_org_state_on_the_token():
 
     assert token.organization_alias == "platform-org"
     assert token.org_budget_snapshot == OrgBudgetSnapshot(spend=12.5, max_budget=100.0)
+
+
+@pytest.mark.asyncio
+async def test_expired_organization_rejects_requests_even_with_weekly_budget_remaining():
+    from datetime import datetime, timezone
+
+    from litellm.proxy._types import LiteLLM_OrganizationTable
+    from litellm.proxy.auth.auth_checks import organization_max_budget_check
+
+    org: Final = LiteLLM_OrganizationTable(
+        organization_id="o1",
+        budget_id="budget-1",
+        created_by="admin",
+        updated_by="admin",
+        spend=2,
+        subscription_expires_at=datetime(2000, 1, 1, tzinfo=timezone.utc),
+        litellm_budget_table=LiteLLM_BudgetTable(max_budget=100),
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key="org_id:o1:with_budget", value=org, model_type=LiteLLM_OrganizationTable)
+    with pytest.raises(litellm.BudgetExceededError, match="subscription has expired"):
+        await organization_max_budget_check(
+            valid_token=UserAPIKeyAuth(token="k1", org_id="o1"),
+            team_object=None,
+            prisma_client=MagicMock(),
+            user_api_key_cache=cache,
+            proxy_logging_obj=MagicMock(),
+        )
 
 
 @pytest.mark.parametrize("warmed_by_auth_prefetch", [False, True])

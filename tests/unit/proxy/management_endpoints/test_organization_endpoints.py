@@ -830,6 +830,7 @@ async def _run_update_organization_v2(
 
     existing_org = MagicMock()
     existing_org.budget_id = existing_budget_id
+    existing_org.subscription_expires_at = None
     existing_org.object_permission_id = existing_object_permission_id
     existing_org.metadata = existing_metadata
 
@@ -1173,6 +1174,7 @@ async def _run_legacy_update_organization(
 
     existing_org = MagicMock()
     existing_org.budget_id = existing_budget_id
+    existing_org.subscription_expires_at = None
     existing_org.metadata = {}
     mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
@@ -1457,6 +1459,9 @@ def _organization_route_targets() -> list[tuple[str, str]]:
 _ORGANIZATION_ROUTE_REQUESTS: Final[Mapping[tuple[str, str], Mapping[str, object]]] = MappingProxyType(
     {
         ("POST", "/organization/new"): {"json": {"organization_alias": "org-under-test"}},
+        ("POST", "/organization/org-under-test/subscription/renew"): {
+            "json": {"expected_expiry": "2030-02-28T21:00:00Z"}
+        },
         ("DELETE", "/organization/delete"): {"json": {"organization_ids": ["org-under-test"]}},
         ("GET", "/organization/info"): {"params": {"organization_id": "org-under-test"}},
         ("POST", "/organization/info"): {"json": {"organizations": ["org-under-test"]}},
@@ -1795,6 +1800,7 @@ async def test_budget_summary_is_membership_scoped_explicit_projection(monkeypat
         organization_alias="Organization",
         spend=spend,
         budget_id="private",
+        subscription_expires_at=None,
         metadata={"secret": "private"},
         litellm_budget_table=SimpleNamespace(
             max_budget=maximum, budget_duration="1mo", budget_reset_day=16, budget_reset_at=reset
@@ -1819,6 +1825,7 @@ async def test_budget_summary_is_membership_scoped_explicit_projection(monkeypat
                 "budget_duration": "1mo",
                 "budget_reset_day": 16,
                 "budget_reset_at": "2030-01-15T21:00:00Z",
+                "subscription_expired": False,
             }
         ]
     }
@@ -1865,7 +1872,7 @@ async def test_budget_summary_handles_absent_budget_schedule(monkeypatch):
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.management_endpoints.organization_endpoints import organization_budget_summary
 
-    row: Final = SimpleNamespace(organization_id="org", organization_alias=None, spend=3.0, litellm_budget_table=None)
+    row: Final = SimpleNamespace(organization_id="org", organization_alias=None, spend=3.0, litellm_budget_table=None, subscription_expires_at=None)
     table: Final = SimpleNamespace(find_many=AsyncMock(return_value=[row]))
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_organizationtable=table))

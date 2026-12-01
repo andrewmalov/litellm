@@ -16,10 +16,12 @@ const organizationFields = {
   budget_duration: z.string().nullable(),
   budget_reset_day: z.number().nullable(),
   budget_reset_at: z.iso.datetime({ offset: true }).nullable(),
+  subscription_expired: z.boolean().optional(),
 };
 const summarySchema = z.object({ organizations: z.array(z.object(organizationFields)) });
 
-const dollars = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dollars = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+const percentage = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: 1 });
 const moscowTimeOptions: Intl.DateTimeFormatOptions = {
   timeZone: "Europe/Moscow",
   day: "2-digit",
@@ -76,59 +78,69 @@ export default function OrganizationBudgetCard({ accessToken, userId }: Props) {
 
   return (
     <div className="grid gap-4">
-      {summary.data.organizations.map((organization) => (
-        <Card key={organization.organization_id} size="sm">
-          <CardHeader>
-            <CardTitle>
-              <h2>Бюджет организации</h2>
-            </CardTitle>
-            <p className="text-sm text-muted-foreground">
-              {organization.organization_alias || organization.organization_id}
-            </p>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <dl className="grid gap-4 sm:grid-cols-3">
-              <div>
-                <dt className="text-muted-foreground">
-                  {organization.budget_duration === "1mo" && "Месячный лимит"}
-                  {organization.budget_duration !== "1mo" &&
-                    `Лимит${organization.budget_duration ? ` (${organization.budget_duration})` : ""}`}
-                </dt>
-                <dd className="font-medium tabular-nums">
-                  {organization.max_budget === null ? "Без лимита" : `${dollars.format(organization.max_budget)} USD`}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Потрачено</dt>
-                <dd className="font-medium tabular-nums">{dollars.format(organization.spend)} USD</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Осталось</dt>
-                <dd className="font-medium tabular-nums">
-                  {organization.remaining_budget === null
-                    ? "Без лимита"
-                    : `${dollars.format(organization.remaining_budget)} USD`}
-                </dd>
-              </div>
-            </dl>
-            {organization.max_budget !== null && organization.spend >= organization.max_budget && (
-              <p className="text-sm text-destructive">Запросы заблокированы: бюджет исчерпан</p>
-            )}
-            <div className="text-sm text-muted-foreground">
-              {organization.budget_reset_at ? (
-                <>
-                  Бюджет обновится:{" "}
-                  <time dateTime={organization.budget_reset_at}>
-                    {moscowTime.format(new Date(organization.budget_reset_at))} МСК
-                  </time>
-                </>
+      {summary.data.organizations.map((organization) => {
+        const weekly = organization.budget_duration === "7d";
+        const balance = organization.subscription_expired ? 0 : organization.remaining_budget;
+        const fraction =
+          organization.max_budget && balance !== null ? Math.min(1, Math.max(0, balance / organization.max_budget)) : 0;
+        return (
+          <Card key={organization.organization_id} size="sm">
+            <CardHeader>
+              <CardTitle>
+                <h2>{weekly ? "Недельный лимит" : "Бюджет организации"}</h2>
+              </CardTitle>
+              <p className="text-sm text-muted-foreground">
+                {organization.organization_alias || organization.organization_id}
+              </p>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {organization.max_budget === null || balance === null ? (
+                <p className="text-sm text-muted-foreground">Без лимита</p>
               ) : (
-                "Автоматический сброс не настроен"
+                <div className="space-y-2">
+                  <p className="text-3xl font-semibold tabular-nums">{percentage.format(fraction)}</p>
+                  <div
+                    role="meter"
+                    aria-label="Остаток лимита"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={fraction * 100}
+                    aria-valuetext={percentage.format(fraction)}
+                    className="h-3 overflow-hidden rounded-full bg-muted"
+                  >
+                    <div className="h-full rounded-full bg-primary" style={{ width: `${fraction * 100}%` }} />
+                  </div>
+                  <p className="text-xs tabular-nums text-muted-foreground">
+                    Осталось {dollars.format(balance)} из {dollars.format(organization.max_budget)} USD
+                  </p>
+                </div>
               )}
-            </div>
-          </CardContent>
-        </Card>
-      ))}
+              {organization.subscription_expired ? (
+                <p className="text-sm text-destructive">Срок действия закончился. Ожидается продление</p>
+              ) : (
+                organization.max_budget !== null &&
+                organization.spend >= organization.max_budget && (
+                  <p className="text-sm text-destructive">Запросы заблокированы: бюджет исчерпан</p>
+                )
+              )}
+              {!organization.subscription_expired && (
+                <div className="text-sm text-muted-foreground">
+                  {organization.budget_reset_at ? (
+                    <>
+                      Бюджет обновится:{" "}
+                      <time dateTime={organization.budget_reset_at}>
+                        {moscowTime.format(new Date(organization.budget_reset_at))} МСК
+                      </time>
+                    </>
+                  ) : (
+                    "Автоматический сброс не настроен"
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        );
+      })}
     </div>
   );
 }

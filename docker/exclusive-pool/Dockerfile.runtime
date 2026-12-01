@@ -12,7 +12,7 @@ LABEL org.opencontainers.image.base.name=${BASE_IMAGE}
 COPY litellm/litellm_core_utils/device_identity.py litellm/litellm_core_utils/token_counter.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/
 COPY litellm/router_utils/exclusive_pool/ /app/.venv/lib/python3.13/site-packages/litellm/router_utils/exclusive_pool/
 COPY litellm/proxy/common_request_processing.py litellm/proxy/proxy_server.py litellm/proxy/utils.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/
-COPY litellm/proxy/auth/user_api_key_auth.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/auth/
+COPY litellm/proxy/auth/user_api_key_auth.py litellm/proxy/auth/auth_checks.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/auth/
 COPY litellm/proxy/management_endpoints/key_management_endpoints.py litellm/proxy/management_endpoints/organization_endpoints.py litellm/proxy/management_endpoints/team_endpoints.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/management_endpoints/
 COPY litellm/proxy/management_helpers/key_budget_policy.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/management_helpers/
 COPY litellm/proxy/management_helpers/utils.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/management_helpers/
@@ -20,9 +20,9 @@ COPY litellm/proxy/anthropic_endpoints/endpoints.py /app/.venv/lib/python3.13/si
 
 COPY litellm/llms/anthropic/count_tokens/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/anthropic/count_tokens/
 
-COPY litellm/models/budget.py /app/.venv/lib/python3.13/site-packages/litellm/models/
+COPY litellm/models/budget.py litellm/models/organization.py /app/.venv/lib/python3.13/site-packages/litellm/models/
 COPY litellm/proxy/_types.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/
-COPY litellm/proxy/common_utils/timezone_utils.py litellm/proxy/common_utils/reset_budget_job.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/common_utils/
+COPY litellm/proxy/common_utils/organization_subscription.py litellm/proxy/common_utils/timezone_utils.py litellm/proxy/common_utils/reset_budget_job.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/common_utils/
 COPY litellm/proxy/management_endpoints/budget_management_endpoints.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/management_endpoints/
 COPY schema.prisma /app/schema.prisma
 COPY litellm/proxy/schema.prisma /app/.venv/lib/python3.13/site-packages/litellm/proxy/schema.prisma
@@ -30,6 +30,8 @@ COPY litellm-proxy-extras/litellm_proxy_extras/schema.prisma /app/litellm-proxy-
 COPY litellm-proxy-extras/litellm_proxy_extras/schema.prisma /app/.venv/lib/python3.13/site-packages/litellm_proxy_extras/schema.prisma
 COPY litellm-proxy-extras/litellm_proxy_extras/migrations/20261111150000_add_budget_reset_day/ /app/litellm-proxy-extras/litellm_proxy_extras/migrations/20261111150000_add_budget_reset_day/
 COPY litellm-proxy-extras/litellm_proxy_extras/migrations/20261111150000_add_budget_reset_day/ /app/.venv/lib/python3.13/site-packages/litellm_proxy_extras/migrations/20261111150000_add_budget_reset_day/
+COPY litellm-proxy-extras/litellm_proxy_extras/migrations/20261201000000_organization_subscription/ /app/litellm-proxy-extras/litellm_proxy_extras/migrations/20261201000000_organization_subscription/
+COPY litellm-proxy-extras/litellm_proxy_extras/migrations/20261201000000_organization_subscription/ /app/.venv/lib/python3.13/site-packages/litellm_proxy_extras/migrations/20261201000000_organization_subscription/
 RUN prisma generate --schema=/app/schema.prisma && \
     python -c "from litellm.router_utils.exclusive_pool.callback import ExclusiveEndpointPool; from prisma.models import LiteLLM_BudgetTable; assert 'budget_reset_day' in LiteLLM_BudgetTable.model_fields"
 

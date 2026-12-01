@@ -5,6 +5,8 @@ Canonical definition for ``litellm_organizationtable``. Re-exported from
 ``litellm.proxy._types`` for backwards compatibility.
 """
 
+from datetime import datetime
+
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.user import LiteLLM_UserTable
@@ -17,6 +19,8 @@ class LiteLLM_OrganizationTable(LiteLLMPydanticObjectBase):
     organization_id: str | None = None
     organization_alias: str | None = None
     budget_id: str
+    subscription_expires_at: datetime | None = None
+    subscription_billing_day: int | None = None
     spend: float = 0.0
     metadata: dict | None = None
     models: list[str] = []
