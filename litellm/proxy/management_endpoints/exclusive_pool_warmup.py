@@ -65,5 +65,7 @@ async def update_warmup(
         raise HTTPException(status_code=result.failure.status, detail=result.failure.message)
     if isinstance(result, Failure):
         raise HTTPException(status_code=result.status, detail=result.message)
+    if request.action == "release":
+        return WarmupStatus(drained=True)
     deployments: Final = store.config.resolve(result).upstream_deployments(request.upstream)
     return WarmupStatus(drained=quota_warmup_drained(result, deployments))
