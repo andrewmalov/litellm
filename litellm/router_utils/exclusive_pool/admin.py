@@ -12,12 +12,45 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 from redis.asyncio import Redis
 
-from .models import CatalogEntry, DarioHealth, Denied, Failure, FrozenModel, Health, PoolConfig, Snapshot
+from .models import CatalogEntry, DarioHealth, Denied, Failure, FrozenModel, Health, PoolConfig, QuotaWarmup, Snapshot
 from .recovery import enable, record_dario_health
 from .state import abort, complete, unavailable
 from .store import RedisPoolStore
 
 _DARIO_REPORTS: Final = TypeAdapter(tuple[DarioHealth, ...])
+
+
+def quota_warmup_drained(snapshot: Snapshot, deployments: frozenset[str]) -> bool:
+    return not any(op.started and op.resource in deployments for op in snapshot.operations)
+
+
+def set_quota_warmup(
+    snapshot: Snapshot, config: PoolConfig, upstream: str, cycle: str, *, release: bool
+) -> Snapshot | Denied:
+    deployments: Final = config.upstream_deployments(upstream)
+    current: Final = next((item for item in snapshot.quota_warmups if item.upstream == upstream), None)
+    if release and current is None:
+        return snapshot
+    if (
+        (current is not None and current.cycle != cycle)
+        or (release and not quota_warmup_drained(snapshot, deployments))
+        or (not release and not any(r.upstream_id == upstream for r in config.primaries))
+    ):
+        return Denied(
+            state=snapshot,
+            failure=Failure(
+                code="routing_state_unavailable", status=409, message="Upstream is unavailable for this warmup action"
+            ),
+        )
+    if release:
+        return snapshot.model_copy(
+            update={"quota_warmups": tuple(item for item in snapshot.quota_warmups if item.upstream != upstream)}
+        )
+    if current is not None:
+        return snapshot
+    return snapshot.model_copy(
+        update={"quota_warmups": (*snapshot.quota_warmups, QuotaWarmup(upstream=upstream, cycle=cycle))}
+    )
 
 
 def confirm_idle(snapshot: Snapshot, config: PoolConfig, operation: str, now: float) -> Snapshot | Denied:

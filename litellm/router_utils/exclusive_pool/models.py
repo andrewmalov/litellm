@@ -267,6 +267,11 @@ class RoutingCounters(FrozenModel):
     rejections: tuple[RoutingRejection, ...] = ()
 
 
+class QuotaWarmup(FrozenModel):
+    upstream: str
+    cycle: str
+
+
 class Snapshot(FrozenModel):
     fingerprint: str
     catalog: tuple[CatalogEntry, ...] = ()
@@ -278,6 +283,7 @@ class Snapshot(FrozenModel):
     charges: tuple[Charge, ...] = ()
     health: tuple[Health, ...] = ()
     dario_health: tuple[DarioHealth, ...] = ()
+    quota_warmups: tuple[QuotaWarmup, ...] = ()
     events: tuple[Event, ...] = ()
     routing_counters: tuple[RoutingCounters, ...] = ()
 

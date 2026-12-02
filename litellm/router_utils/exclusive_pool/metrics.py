@@ -12,7 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, G
 from redis.asyncio import Redis
 
 from .models import Admission, CatalogEntry, Failure, PoolConfig, RoutingCounters, RoutingRejectionReason, Snapshot
-from .state import _prune, _resource_available, catalog_is_current
+from .state import _prune, _resource_available, catalog_is_current, quota_warmup_blocked
 from .store import RedisPoolStore
 
 _ROUTING_REASONS: Final = cast(tuple[RoutingRejectionReason, ...], get_args(RoutingRejectionReason))
@@ -86,9 +86,10 @@ def render_metrics(snapshot: Snapshot, config: PoolConfig, now: float, tokens: i
         for entry in entries:
             status: Final = next(h for h in current.health if h.resource == entry.resource.id)
             values: Final = (model, entry.resource.upstream_id, entry.role, entry.resource.id)
-            health.labels(*values, status.status).set(1)
+            blocked: Final = quota_warmup_blocked(current, entry.resource.upstream_id)
+            health.labels(*values, "disabled" if blocked else status.status).set(1)
             assigned.labels(*values).set(int(bool(bound & resolved.upstream_deployments(entry.resource.upstream_id))))
-            if status.status in ("cooldown", "disabled") and status.retry_at > 0:
+            if not blocked and status.status in ("cooldown", "disabled") and status.retry_at > 0:
                 retry.labels(*values).set(status.retry_at)
     return generate_latest(registry).decode()
 

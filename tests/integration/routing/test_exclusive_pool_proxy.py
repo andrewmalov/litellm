@@ -82,11 +82,15 @@ def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
     dynamic: Final = mode in (True, "anthropic-discovery")
     provider: Final = "anthropic" if mode in ("anthropic", "anthropic-parallel", "anthropic-discovery") else "openai"
     marker: Final = uuid.uuid4().hex
+    primary_upstream: Final = "gw-1" if mode == "quota-warmup" else "a"
     config: Final = PoolConfig(
         pool_id=f"pool-{marker}",
         discovery=dynamic,
         models=(f"exclusive-{marker}",),
-        primaries=(Resource(id=f"a-{marker}", upstream_id="a"), Resource(id=f"b-{marker}", upstream_id="b")),
+        primaries=(
+            Resource(id=f"a-{marker}", upstream_id=primary_upstream),
+            Resource(id=f"b-{marker}", upstream_id="b"),
+        ),
         fallback=Resource(id=f"f-{marker}", upstream_id="f", limits=Limits(parallel=2)),
         client_limits=Limits(parallel=2 if mode == "anthropic-parallel" else 1),
         heartbeat_seconds=0.1,
@@ -1164,3 +1168,24 @@ def test_messages_attachment_reaches_strict_fallback_without_duplicate_content_t
         assert rig.calls.empty()
     finally:
         rig.proxy.post("/key/delete", {"keys": list(keys)})
+
+
+@pytest.mark.parametrize("rig", ["quota-warmup"], indirect=True)
+def test_quota_warmup_admin_blocks_routing_on_both_workers(rig: Rig) -> None:
+    path: Final = "/model/exclusive-pool/warmup"
+    upstream: Final = rig.config.primaries[0].upstream_id
+    cycle: Final = uuid.uuid4().hex
+    request: Final = {"upstream": upstream, "cycle": cycle, "action": "disable"}
+    listing: Final = rig.proxy.request("GET", path)
+    assert listing.status_code == 200, listing.text
+    assert upstream in listing.json()
+    assert rig.proxy.request("POST", path, request, key="invalid-key").is_client_error
+    blocked: Final = rig.proxy.post(path, request)
+    assert blocked == {"drained": True}
+    assert (
+        rig.proxy.request("POST", path, {**request, "cycle": uuid.uuid4().hex, "action": "release"}).status_code == 409
+    )
+    response: Final = rig.chat(rig.proxy.key, "device")
+    assert response.status_code == 200, response.text
+    assert response.headers["x-litellm-model-id"] == rig.config.primaries[1].id
+    assert rig.proxy.post(path, {**request, "action": "release"}) == {"drained": True}

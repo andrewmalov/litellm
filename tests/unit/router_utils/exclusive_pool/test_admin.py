@@ -102,3 +102,37 @@ def test_static_to_discovery_migration_preserves_bindings_health_and_quota_histo
     assert migrated.charges == disabled.charges
     assert tuple(entry.resource.upstream_id for entry in migrated.catalog) == ("physical-a", "physical-f")
     assert all(not entry.active for entry in migrated.catalog)
+
+
+def test_quota_warmup_blocks_reserved_and_new_requests_until_owned_release() -> None:
+    from litellm.router_utils.exclusive_pool.admin import set_quota_warmup
+    from litellm.router_utils.exclusive_pool.state import complete
+
+    config: Final = PoolConfig(
+        pool_id="p",
+        models=("m",),
+        discovery=True,
+        primaries=(Resource(id="a", upstream_id="gw-87"), Resource(id="b", upstream_id="gw-87")),
+        fallback=Resource(id="f", upstream_id="f"),
+        client_limits=Limits(),
+    )
+    config_for_routing: Final = config.model_copy(update={"discovery": False})
+    request: Final = Admission(client="c", device="d", operation="one", tokens=1, eligible=("a", "b", "f"))
+    pending: Final = acquire(empty_state(config_for_routing), config_for_routing, request, now=1)
+    assert isinstance(pending, Granted)
+    running: Final = start(pending.state, "one", now=1, config=config_for_routing)
+    blocked: Final = set_quota_warmup(running, config_for_routing, "gw-87", "current", release=False)
+    assert not isinstance(blocked, Denied)
+    reserved: Final = set_quota_warmup(pending.state, config_for_routing, "gw-87", "current", release=False)
+    assert not isinstance(reserved, Denied)
+    assert not start(reserved, "one", now=2, config=config_for_routing).operations[0].started
+    next_request: Final = request.model_copy(update={"client": "new", "operation": "new"})
+    rerouted: Final = acquire(blocked, config_for_routing, next_request, now=2)
+    assert isinstance(rerouted, Granted) and rerouted.resource == "f"
+    assert isinstance(set_quota_warmup(blocked, config_for_routing, "gw-87", "current", release=True), Denied)
+    drained: Final = complete(blocked, config_for_routing, "one", now=3, actual_tokens=1)
+    assert isinstance(set_quota_warmup(drained, config_for_routing, "gw-87", "old", release=True), Denied)
+    released: Final = set_quota_warmup(drained, config_for_routing, "gw-87", "current", release=True)
+    assert not isinstance(released, Denied)
+    restored: Final = acquire(released, config_for_routing, request.model_copy(update={"operation": "restored"}), now=4)
+    assert isinstance(restored, Granted) and restored.resource in {"a", "b"}

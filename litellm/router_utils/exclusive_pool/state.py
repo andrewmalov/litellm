@@ -140,6 +140,8 @@ def _recovery_allowed(
 
 
 def _dario_unavailable(state: Snapshot, resource: Resource, now: float) -> bool:
+    if quota_warmup_blocked(state, resource.upstream_id):
+        return True
     return any(
         item.upstream == resource.upstream_id
         and item.status in ("unavailable", "rate_limited")
@@ -150,6 +152,10 @@ def _dario_unavailable(state: Snapshot, resource: Resource, now: float) -> bool:
         )
         for item in state.dario_health
     )
+
+
+def quota_warmup_blocked(state: Snapshot, upstream: str) -> bool:
+    return any(item.upstream == upstream for item in state.quota_warmups)
 
 
 def _resource_available(
