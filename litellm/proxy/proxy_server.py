@@ -10326,7 +10326,7 @@ async def async_data_generator(
         raise
     except Exception as e:
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
-        await proxy_logging_obj.post_call_failure_hook(
+        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=request_data,
@@ -10354,11 +10354,12 @@ async def async_data_generator(
             # Including it in the SSE response leaks internal details to clients.
             error_msg = str(e)
 
+        public_error: Final = replacement if isinstance(replacement, ProxyException) else e
         proxy_exception: Final = ProxyException(
-            message=getattr(e, "message", error_msg),
-            type=getattr(e, "type", "None"),
-            param=getattr(e, "param", "None"),
-            code=getattr(e, "status_code", 500),
+            message=getattr(public_error, "message", error_msg),
+            type=getattr(public_error, "type", "None"),
+            param=getattr(public_error, "param", "None"),
+            code=public_error.code if isinstance(public_error, ProxyException) else getattr(e, "status_code", 500),
         )
         error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
         stream_completed = True

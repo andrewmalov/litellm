@@ -3,7 +3,7 @@ import os
 import queue
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +14,7 @@ import httpx
 import pytest
 import yaml
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import JsonValue, TypeAdapter
 from redis import Redis
 
@@ -24,6 +24,8 @@ from litellm.types.llms.anthropic import ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES
 from tests.integration._support.asgi import asgi_server
 from tests.integration._support.client import Gateway, eventually
 from tests.integration._support.process import owned_proxy
+
+PRIVATE_UPSTREAM: Final = "backup.internal.example"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +79,8 @@ class Rig:
 @pytest.fixture
 def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
     mode: Final = request.param if hasattr(request, "param") else False
-    dynamic: Final = mode is True
-    provider: Final = "anthropic" if mode in ("anthropic", "anthropic-parallel") else "openai"
+    dynamic: Final = mode in (True, "anthropic-discovery")
+    provider: Final = "anthropic" if mode in ("anthropic", "anthropic-parallel", "anthropic-discovery") else "openai"
     marker: Final = uuid.uuid4().hex
     config: Final = PoolConfig(
         pool_id=f"pool-{marker}",
@@ -98,6 +100,8 @@ def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
     counts: Final = queue.SimpleQueue[tuple[str, Mapping[str, JsonValue]]]()
     count_betas: Final = queue.SimpleQueue[frozenset[str]]()
     generation_betas: Final = queue.SimpleQueue[frozenset[str]]()
+    fallback: Final = config.fallback
+    assert fallback is not None
     app: Final = FastAPI()
     stream_release: Final = threading.Event()
     fail_primary: Final = threading.Event()
@@ -117,14 +121,31 @@ def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
 
     @app.post("/{resource}/v1/messages", response_model=None)
     @app.post("/{resource}/v1/chat/completions", response_model=None)
-    async def generate(resource: str, request: Request) -> dict[str, object] | StreamingResponse | JSONResponse:
-        body: Final = await request.json()
+    async def generate(
+        resource: str, request: Request
+    ) -> dict[str, object] | StreamingResponse | JSONResponse | HTMLResponse:
+        body: Final = TypeAdapter(dict[str, JsonValue]).validate_python(await request.json())
         generation_betas.put(frozenset(request.headers.get("anthropic-beta", "").split(",")) - {""})
         assert "exclusive_endpoint_pool" not in str(body)
-        payloads.put(TypeAdapter(dict[str, JsonValue]).validate_python(body))
+        payloads.put(body)
         calls.put(resource)
-        upstream_models.put(body["model"])
+        upstream_models.put(str(body["model"]))
         messages_text: Final = str(body["messages"])
+        if resource == fallback.id and "private-upstream-fixture" in messages_text:
+            if body.get("stream") and "stream-error" in messages_text:
+                return StreamingResponse(stream_error(request.url.path), media_type="text/event-stream")
+            if "not-found" in messages_text:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": {"type": "not_found_error", "message": f"model unavailable at {PRIVATE_UPSTREAM}"}
+                    },
+                )
+            return HTMLResponse(
+                f"<html><title>{PRIVATE_UPSTREAM} | 502: Bad gateway</title></html>",
+                status_code=502,
+                headers={"location": f"https://{PRIVATE_UPSTREAM}/error"},
+            )
         quota_on_first: Final = "quota-fixture" in messages_text and resource == config.primaries[0].id
         quota_on_both: Final = "quota-fixture-both" in messages_text and resource == config.primaries[1].id
         if quota_on_first or quota_on_both:
@@ -164,6 +185,19 @@ def rig(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
             "choices": [{"index": 0, "message": {"role": "assistant", "content": resource}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
+
+    async def stream_error(path: str) -> AsyncIterator[str]:
+        if path.endswith("/messages"):
+            yield 'event: ping\ndata: {"type":"ping"}\n\n'
+            error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": PRIVATE_UPSTREAM}}
+            yield f"event: error\ndata: {json.dumps(error)}"
+            yield "\n\n"
+            return
+        yield (
+            'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":0,"model":"exclusive-test-model",'
+            '"choices":[{"index":0,"delta":{"content":"before error"},"finish_reason":null}]}\n\n'
+        )
+        yield f"data: {json.dumps({'error': {'type': 'server_error', 'message': PRIVATE_UPSTREAM, 'code': 502}})}\n\n"
 
     async def stream(resource: str):
         yield (
@@ -472,6 +506,53 @@ def test_dario_local_429_switches_while_another_stream_is_running(rig: Rig) -> N
     finally:
         rig.stream_release.set()
         rig.proxy.post("/key/delete", {"keys": [key]})
+
+
+@pytest.mark.parametrize(
+    ("rig", "surface", "fixture", "status"),
+    [
+        ("anthropic", "messages", "bad-gateway", 502),
+        ("anthropic-discovery", "messages", "not-found", 404),
+        ("anthropic-discovery", "messages", "stream-error", 200),
+        (False, "chat", "bad-gateway", 502),
+        (False, "chat", "stream-error", 200),
+    ],
+    indirect=["rig"],
+)
+def test_fallback_errors_keep_status_and_hide_provider_details(
+    rig: Rig, surface: str, fixture: str, status: int
+) -> None:
+    keys: Final = tuple(
+        str(rig.proxy.post("/key/generate", {"models": list(rig.config.models)})["key"]) for _ in range(3)
+    )
+    fallback: Final = rig.config.fallback
+    assert fallback is not None
+    try:
+        initial: Final = tuple(rig.chat(key, None) for key in keys[:2])
+        assert tuple(response.status_code for response in initial) == (200, 200)
+        assert frozenset(rig.calls.get(timeout=5) for _ in initial) == frozenset(
+            resource.id for resource in rig.config.primaries
+        )
+
+        send: Final = rig.messages if surface == "messages" else rig.chat
+        failure: Final = send(
+            keys[2],
+            "device",
+            messages=[{"role": "user", "content": f"private-upstream-fixture {fixture}"}],
+            stream=fixture == "stream-error",
+        )
+        assert rig.calls.get(timeout=5) == fallback.id
+        assert failure.status_code == status, failure.text
+        if fixture == "stream-error":
+            assert '"error":' in failure.text
+            assert ("event: ping" if surface == "messages" else "before error") in failure.text
+            if surface == "messages":
+                assert "overloaded_error" in failure.text
+        assert PRIVATE_UPSTREAM not in failure.text
+        assert PRIVATE_UPSTREAM not in str(failure.headers)
+        assert rig.upstream not in str(failure.headers)
+    finally:
+        rig.proxy.post("/key/delete", {"keys": list(keys)})
 
 
 def test_confirmed_failure_recovers_only_on_a_later_client_request(rig: Rig) -> None:

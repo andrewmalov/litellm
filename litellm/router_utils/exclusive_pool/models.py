@@ -165,6 +165,7 @@ class Failure(FrozenModel):
         "routing_state_unavailable",
         "unsupported_pool_request",
         "upstream_stream_incomplete",
+        "upstream_error",
         "pool_reference_binding_required",
         "pool_reference_upstream_unavailable",
         "pool_reference_upstream_busy",

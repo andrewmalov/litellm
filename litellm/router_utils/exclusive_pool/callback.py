@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import uuid
 import weakref
@@ -16,12 +17,17 @@ from pydantic import ValidationError
 from redis.asyncio import Redis
 
 import litellm
+from litellm.anthropic_interface.exceptions.exception_mapping_utils import ANTHROPIC_ERROR_TYPE_MAP
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.device_identity import DeviceMissing, device_identity
 from litellm.litellm_core_utils.provider_affinity import get_stable_session_id
+from litellm.llms.anthropic.pass_through.messages.streaming_iterator import parse_anthropic_error_event
 from litellm.llms.anthropic.pass_through.utils import claude_code_session_id
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.openai_error_payload import attribute_of, error_status_code
+from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+from litellm.types.router import Deployment
 from litellm.types.utils import AllMessageValues, CallTypes, CallTypesLiteral, LLMResponseTypes
 
 from . import state
@@ -34,6 +40,7 @@ from .request import (
     TICKET_KEY,
     DeploymentView,
     MetadataCarriers,
+    PoolProxyException,
     RequestView,
     SignedTicket,
     StreamProgress,
@@ -48,6 +55,8 @@ from .store import RedisPoolStore
 from .worker import RecoveryWorker
 
 _LOGGER: Final = logging.getLogger(__name__)
+_SSE_FRAME_BOUNDARY: Final = re.compile(rb"(?<=\r\n\r\n)|(?<=\r\r)|(?<=\n\n)")
+_SSE_ERROR_EVENT: Final = re.compile(rb"(?m)^event:[ \t]*error\r?$")
 
 
 class ExclusiveEndpointPool(CustomLogger):
@@ -367,6 +376,50 @@ class ExclusiveEndpointPool(CustomLogger):
                     code="client_rate_limit_exceeded", status=429, message="Client rate limit exceeded", retry_after=60
                 )
             )
+        if ticket is None or isinstance(original_exception, PoolProxyException):
+            return
+        failed: Final = attribute_of(original_exception, "failed_deployment_id")
+        if await self._is_fallback_failure(failed, request_data.get("deployment")):
+            raise_public(
+                Failure(
+                    code="upstream_error",
+                    status=error_status_code(original_exception, 502),
+                    message="The model provider could not complete the request",
+                )
+            )
+
+    def _is_fallback_deployment(self, deployment: object) -> bool:
+        if not isinstance(deployment, Deployment):
+            return False
+        if self.store.config.discovery:
+            labels: Final[Mapping[str, object]] = deployment.model_info.model_extra or {}
+            return (
+                labels.get("exclusive_pool") == self.store.config.pool_id
+                and labels.get("exclusive_pool_role") == "fallback"
+            )
+        return deployment.model_info.id is not None and self.store.config.is_fallback(deployment.model_info.id)
+
+    async def _is_fallback_failure(self, failed: object, deployment: object) -> bool:
+        if not isinstance(failed, str):
+            return self._is_fallback_deployment(deployment)
+        if not self.store.config.discovery:
+            return self.store.config.is_fallback(failed)
+        snapshot: Final = await self.store.read()
+        return isinstance(snapshot, Failure) or any(
+            entry.resource.id == failed and entry.role == "fallback" for entry in snapshot.catalog
+        )
+
+    async def async_post_call_response_headers_hook(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: Mapping[str, str] | None = None,
+        litellm_call_info: Mapping[str, object] | None = None,
+    ) -> dict[str, str] | None:  # mutable-ok: CustomLogger's response header contract requires a dictionary
+        if self._ticket(data) is not None and self._is_fallback_deployment(data.get("deployment")):
+            return {"x-litellm-model-api-base": ""}
+        return None
 
     async def async_post_call_streaming_iterator_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # raw SSE
         self,
@@ -381,8 +434,21 @@ class ExclusiveEndpointPool(CustomLogger):
             return
         self._begin_heartbeat(ticket.operation)
         progress: StreamProgress = StreamProgress()  # rebind-ok: fold stream accounting without buffering chunks
+        hide_upstream: Final = ticket.anthropic and self._is_fallback_deployment(request_data.get("deployment"))
+        pending: bytes = b""  # rebind-ok: a fallback SSE event can span multiple transport chunks
         try:
             async for chunk in response:
+                if hide_upstream and isinstance(chunk, (str, bytes, bytearray)):
+                    complete, pending = split_complete_sse_frames(
+                        pending + (chunk.encode() if isinstance(chunk, str) else bytes(chunk))
+                    )
+                    for frame in _SSE_FRAME_BOUNDARY.split(complete)[:-1]:
+                        self._raise_fallback_stream_error(frame)
+                        progress = progress.feed(frame)
+                        yield frame
+                    continue
+                if hide_upstream:
+                    self._raise_fallback_stream_error(chunk)
                 progress = progress.feed(chunk)
                 yield chunk
         except BaseException:
@@ -409,6 +475,20 @@ class ExclusiveEndpointPool(CustomLogger):
                     )
                 )
             await self._complete(ticket, progress.tokens)
+
+    @staticmethod
+    def _raise_fallback_stream_error(chunk: object) -> None:
+        error: Final = parse_anthropic_error_event(chunk)
+        if error is not None:
+            error_type, message, mapped_status = error
+            status: Final = next(
+                (code for code, kind in ANTHROPIC_ERROR_TYPE_MAP.items() if kind == error_type), mapped_status
+            )
+            raise litellm.APIError(status_code=status, message=message, llm_provider="anthropic", model="")
+        if isinstance(chunk, bytes) and _SSE_ERROR_EVENT.search(chunk):
+            raise litellm.APIError(
+                status_code=502, message="Malformed provider error event", llm_provider="anthropic", model=""
+            )
 
     def _ticket(self, data: Mapping[str, object]) -> Ticket | None:
         return MetadataCarriers.model_validate(data).ticket(self.secret)
