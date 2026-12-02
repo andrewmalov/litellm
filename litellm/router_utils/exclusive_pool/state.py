@@ -229,11 +229,6 @@ def _choose(
             return selected
         if active_resources and (siblings or request.pin_upstream):
             return "active_operation"
-        sibling_ids: Final = frozenset(r.id for r in siblings)
-        if not _dario_unavailable(state, previous, now) and any(
-            h.status in ("ready", "probing") and h.resource in sibling_ids for h in state.health
-        ):
-            return "assigned_upstream_unavailable"
     candidates: Final = tuple(
         r for r in (*_ordered_primaries(state, config), *config.fallbacks) if r.id in request.eligible
     )

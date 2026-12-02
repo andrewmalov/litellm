@@ -579,3 +579,32 @@ def test_key_can_move_when_its_upstream_has_no_eligible_deployment(with_active_r
     assert {op.id for op in outcome.state.operations} == (
         {"one", "new-model"} if with_active_request else {"new-model"}
     )
+
+
+@pytest.mark.parametrize("replacement_active", [False, True])
+def test_rate_limit_failover_checks_fallback_when_replacement_has_no_capacity(replacement_active: bool) -> None:
+    from litellm.router_utils.exclusive_pool.recovery import ErrorPolicy, fail
+
+    defaults: Final = config()
+    cfg: Final = defaults.model_copy(
+        update={"primaries": (defaults.primaries[0], Resource(id="b", upstream_id="physical-b", limits=Limits(rpm=1)))}
+    )
+    first: Final = acquire(empty_state(cfg), cfg, request("one"), now=0)
+    assert isinstance(first, Granted) and first.resource == "a"
+    cooling: Final = fail(
+        start(first.state, "one", now=0),
+        cfg,
+        "one",
+        ErrorPolicy(kind="cooldown", confirmed_end=True, shared_quota=True, base_seconds=30),
+        now=1,
+        jitter=0,
+    )
+    replacement: Final = acquire(cooling, cfg, request("one", operation="replacement"), now=2)
+    assert isinstance(replacement, Granted) and replacement.resource == "b"
+    started: Final = start(replacement.state, "replacement", now=2)
+    current: Final = started if replacement_active else complete(started, cfg, "replacement", now=3)
+    outcome: Final = acquire(current, cfg, request("one", operation="next"), now=4)
+    if replacement_active:
+        assert isinstance(outcome, Denied) and outcome.failure.routing_reason == "active_operation"
+    else:
+        assert isinstance(outcome, Granted) and outcome.resource == "f"
