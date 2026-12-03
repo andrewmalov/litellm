@@ -27,6 +27,7 @@ import httpx
 from httpx import USE_CLIENT_DEFAULT
 from httpx._types import FileContent
 from openai.types.file_deleted import FileDeleted
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
@@ -465,6 +466,7 @@ async def _aiter_bytes_then_close(response: httpx.Response, *, chunk_size: int) 
 
 
 _DECODED_BODY_STALE_HEADERS: Final[frozenset[str]] = frozenset({"content-encoding", "content-length"})
+_ANTHROPIC_OUTBOUND_HEADERS: Final = TypeAdapter(Mapping[str, object])
 
 
 def _decoded_body_headers(response: httpx.Response) -> httpx.Headers:
@@ -2254,7 +2256,12 @@ class BaseLLMHTTPHandler:
             else validated_headers
         )
         request_headers: Final = (
-            dict(forward_anthropic_client_headers(provider_headers, kwargs.get("proxy_server_request")))
+            dict(
+                forward_anthropic_client_headers(
+                    _ANTHROPIC_OUTBOUND_HEADERS.validate_python(provider_headers),
+                    kwargs.get("proxy_server_request"),
+                )
+            )
             if custom_llm_provider == "anthropic" and litellm_params.forward_anthropic_client_headers
             else provider_headers
         )
