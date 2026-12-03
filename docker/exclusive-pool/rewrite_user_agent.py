@@ -6,7 +6,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import CallTypesLiteral
 
-DESKTOP_UA: Final = re.compile(r"(claude-cli/[0-9]+(?:\.[0-9]+)*) \(external, claude-desktop-3p\)")
+DESKTOP_UA: Final = re.compile(r"(claude-cli/[0-9]+(?:\.[0-9]+)*) \(external, claude-desktop-3p(?:, [^()\r\n]+)?\)")
 
 
 class RewriteClaudeDesktopUserAgent(CustomLogger):

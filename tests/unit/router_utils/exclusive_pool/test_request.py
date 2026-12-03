@@ -1,10 +1,53 @@
-from typing import Final
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Final, Protocol, runtime_checkable
 
 import pytest
+from pydantic import InstanceOf, TypeAdapter
 
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.router_utils.exclusive_pool.context import estimate_input_tokens
 from litellm.router_utils.exclusive_pool.models import Failure
 from litellm.router_utils.exclusive_pool.request import PoolProxyException, RequestView, Ticket, verified_ticket
+from litellm.types.utils import CallTypesLiteral
+
+
+@runtime_checkable
+class _UserAgentCallback(Protocol):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+    ) -> object: ...
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "expected"),
+    (
+        ("claude-cli/2.1.3 (external, claude-desktop-3p)", "claude-cli/2.1.3 (external, cli)"),
+        ("claude-cli/2.1.3 (external, claude-desktop-3p, extra parameter)", "claude-cli/2.1.3 (external, cli)"),
+        ("claude-cli/2.1.3 (external, cli, extra parameter)", None),
+    ),
+)
+async def test_pool_rewrites_claude_desktop_user_agent(user_agent: str, expected: str | None) -> None:
+    config_path: Final = Path(__file__).resolve().parents[4] / "docker" / "exclusive-pool" / "proxy.yaml"
+    callback: Final = TypeAdapter(InstanceOf[_UserAgentCallback]).validate_python(
+        get_instance_fn("rewrite_user_agent.handler", config_file_path=str(config_path))
+    )
+    result: Final = await callback.async_pre_call_hook(
+        UserAPIKeyAuth(),
+        DualCache(),
+        {"proxy_server_request": {"headers": {"user-agent": user_agent, "x-app": "desktop"}}},
+        "anthropic_messages",
+    )
+    if expected is None:
+        assert result is None
+        return
+    assert result == {"proxy_server_request": {"headers": {"user-agent": expected, "x-app": "desktop"}}}
 
 
 def test_pool_error_preserves_http_status_and_machine_readable_body_code() -> None:
