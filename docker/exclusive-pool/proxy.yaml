@@ -12,6 +12,7 @@ router_settings:
 litellm_settings:
   callbacks:
     - litellm.router_utils.exclusive_pool.configured.callback
+    - rewrite_user_agent.handler
   model_alias_map: *pool_model_aliases
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

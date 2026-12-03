@@ -34,6 +34,12 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ./rewrite_user_agent.py
+        target: /etc/litellm/rewrite_user_agent.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ./pool.json
         target: /etc/litellm/pool.json
         read_only: true
