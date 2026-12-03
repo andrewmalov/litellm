@@ -1,7 +1,10 @@
 from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, ClassVar, Final
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.anthropic_beta_headers_manager import is_beta_header_supported_by_bundled_config
@@ -41,6 +44,62 @@ from .mid_conversation_system import (
 DEFAULT_ANTHROPIC_API_VERSION: Final = "2023-06-01"
 
 _CALLER_CREDENTIAL_HEADERS: Final = frozenset({"x-api-key", "authorization"})
+_ANTHROPIC_CLIENT_HEADERS: Final = frozenset(
+    (
+        "user-agent",
+        "anthropic-dangerous-direct-browser-access",
+        "x-app",
+        "x-claude-code-session-id",
+        "x-client-request-id",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout",
+    )
+)
+
+
+class _ProxyRequestHeaders(TypedDict):
+    headers: ReadOnly[Mapping[str, str]]
+
+
+_PROXY_REQUEST_HEADERS: Final = TypeAdapter(_ProxyRequestHeaders)
+
+
+def _restore_client_beta_order(original: str | None, outgoing: str) -> str:
+    client_flags: Final = tuple(flag.strip() for flag in (original or "").split(",") if flag.strip())
+    if not original or not client_flags:
+        return outgoing
+    final_flags: Final = frozenset(outgoing.split(","))
+    added: Final = tuple(flag for flag in outgoing.split(",") if flag not in client_flags)
+    if final_flags.issuperset(client_flags):
+        return ",".join((original, *added))
+    kept: Final = tuple(flag for flag in client_flags if flag in final_flags)
+    return ",".join((*kept, *added))
+
+
+def forward_anthropic_client_headers(headers: Mapping[str, object], proxy_request: object) -> Mapping[str, object]:
+    if proxy_request is None:
+        return headers
+    try:
+        captured: Final = _PROXY_REQUEST_HEADERS.validate_python(proxy_request)
+    except ValidationError:
+        return headers
+    client: Final = MappingProxyType({key.lower(): value for key, value in captured["headers"].items()})
+    connection_options: Final = frozenset(name.strip().lower() for name in client.get("connection", "").split(","))
+    outgoing_names: Final = frozenset(name.lower() for name in headers)
+    forwardable: Final = (_ANTHROPIC_CLIENT_HEADERS & client.keys()) - connection_options - outgoing_names
+    outgoing_beta: Final = headers.get("anthropic-beta")
+    beta: Final = (
+        {"anthropic-beta": _restore_client_beta_order(client.get("anthropic-beta"), outgoing_beta)}
+        if isinstance(outgoing_beta, str) and "anthropic-beta" not in connection_options
+        else {}
+    )
+    return MappingProxyType({**headers, **{name: client[name] for name in forwardable}, **beta})
 
 
 def _carries_caller_credential(headers: Mapping[str, str]) -> bool:

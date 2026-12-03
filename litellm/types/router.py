@@ -480,6 +480,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     configurable_clientside_auth_params: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS = None
     litellm_credential_name: str | None = None
     provider_affinity_header: str | None = None
+    forward_anthropic_client_headers: bool | None = None
 
     ## LOGGING PARAMS ##
     litellm_trace_id: str | None = None

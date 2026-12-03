@@ -2086,3 +2086,84 @@ def test_native_messages_tool_config_point_marks_last_tool_and_drops_the_key(mon
     assert "cache_control" not in captured["params"]["tools"][0]
     assert captured["messages"][0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
     assert tools == tools_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preserve_headers", [False, True])
+@pytest.mark.parametrize("uses_context_management", [False, True])
+async def test_anthropic_messages_preserves_selected_proxy_headers(
+    preserve_headers: bool, uses_context_management: bool
+) -> None:
+    from litellm.llms.anthropic.pass_through.messages.handler import anthropic_messages
+    from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
+
+    original_beta: Final = "z-client-preview, a-client-preview"
+    proxy_headers: Final = {
+        "user-agent": "example-client/2",
+        "anthropic-beta": original_beta,
+        "x-app": "cli",
+        "x-stainless-lang": "js",
+        "x-claude-code-session-id": "client-session",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "x-api-key": "proxy-credential",
+        "authorization": "Bearer proxy-credential",
+        "x-forwarded-for": "192.0.2.1",
+        "connection": "x-stainless-timeout",
+        "x-stainless-timeout": "1",
+    }
+    deployment_key: Final = "deployment-credential"
+
+    def inspect_upstream(request: httpx.Request) -> httpx.Response:
+        assert request.headers["x-api-key"] == deployment_key
+        assert "authorization" not in request.headers
+        assert "x-forwarded-for" not in request.headers
+        assert "x-stainless-timeout" not in request.headers
+        if preserve_headers:
+            for name in (
+                "user-agent",
+                "x-app",
+                "x-stainless-lang",
+                "x-claude-code-session-id",
+                "anthropic-dangerous-direct-browser-access",
+            ):
+                assert request.headers[name] == proxy_headers[name]
+            context_beta: Final = ANTHROPIC_BETA_HEADER_VALUES.CONTEXT_MANAGEMENT_2025_06_27.value
+            expected_beta: Final = f"{original_beta},{context_beta}" if uses_context_management else original_beta
+            assert request.headers["anthropic-beta"] == expected_beta
+        else:
+            assert request.headers["user-agent"] != proxy_headers["user-agent"]
+            assert "x-app" not in request.headers
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "test-model",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    native_params: Final = (
+        {"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}} if uses_context_management else {}
+    )
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(inspect_upstream))
+    try:
+        result: Final = await anthropic_messages(
+            model="anthropic/test-model",
+            api_base="https://upstream.example",
+            api_key=deployment_key,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            client=upstream,
+            headers={"anthropic-beta": original_beta},
+            proxy_server_request={"headers": proxy_headers},
+            forward_anthropic_client_headers=preserve_headers,
+            **native_params,
+        )
+    finally:
+        await upstream.close()
+    assert result["id"] == "msg_1"

@@ -36220,6 +36220,8 @@ export interface components {
              * @description Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.
              */
             fireworks_forward_user_id?: boolean | null;
+            /** Forward Anthropic Client Headers */
+            forward_anthropic_client_headers?: boolean | null;
             /** Gcs Bucket Name */
             gcs_bucket_name?: string | null;
             /** Google Maps Grounding Cost Per Query */
@@ -51687,6 +51689,8 @@ export interface components {
              * @description Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.
              */
             fireworks_forward_user_id?: boolean | null;
+            /** Forward Anthropic Client Headers */
+            forward_anthropic_client_headers?: boolean | null;
             /** Gcs Bucket Name */
             gcs_bucket_name?: string | null;
             /** Google Maps Grounding Cost Per Query */

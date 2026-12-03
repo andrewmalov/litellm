@@ -296,6 +296,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_target_order",
     "attempted_targets",
     "proxy_server_request",
+    "forward_anthropic_client_headers",
     "standard_logging_object",
     "secret_fields",
     "mock_response",

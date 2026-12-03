@@ -2196,6 +2196,7 @@ class BaseLLMHTTPHandler:
         from litellm.litellm_core_utils.get_provider_specific_headers import (
             ProviderSpecificHeaderUtils,
         )
+        from litellm.llms.anthropic.pass_through.messages.transformation import forward_anthropic_client_headers
 
         if client is None or not isinstance(client, AsyncHTTPHandler):
             async_httpx_client = get_async_httpx_client(llm_provider=litellm.LlmProviders.ANTHROPIC)
@@ -2235,7 +2236,7 @@ class BaseLLMHTTPHandler:
         ):
             await aload_beta_headers_config()
         (
-            headers,
+            validated_headers,
             api_base,
         ) = await anthropic_messages_provider_config.avalidate_anthropic_messages_environment(
             headers=merged_headers or {},
@@ -2247,8 +2248,16 @@ class BaseLLMHTTPHandler:
             api_base=api_base,
         )
 
-        if anthropic_messages_provider_config.should_filter_anthropic_beta_headers():
-            headers = update_headers_with_filtered_beta(headers=headers, provider=custom_llm_provider)
+        provider_headers: Final = (
+            update_headers_with_filtered_beta(headers=validated_headers, provider=custom_llm_provider)
+            if anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
+            else validated_headers
+        )
+        request_headers: Final = (
+            dict(forward_anthropic_client_headers(provider_headers, kwargs.get("proxy_server_request")))
+            if custom_llm_provider == "anthropic" and litellm_params.forward_anthropic_client_headers
+            else provider_headers
+        )
 
         from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
@@ -2278,7 +2287,7 @@ class BaseLLMHTTPHandler:
             messages=messages,
             anthropic_messages_optional_request_params=request_params,
             litellm_params=litellm_params,
-            headers=headers,
+            headers=request_headers,
         )
         logging_obj.stream = stream
         logging_obj.model_call_details.update(request_body)
@@ -2298,7 +2307,7 @@ class BaseLLMHTTPHandler:
         headers, signed_json_body = await sign_request_off_loop_if_aws(
             anthropic_messages_provider_config,
             anthropic_messages_provider_config.sign_request,
-            headers=headers,
+            headers=request_headers,
             optional_params=dict(litellm_params),  # dynamic aws_* params are passed under litellm_params
             request_data=request_body,
             api_base=request_url,
